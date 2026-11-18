@@ -2,10 +2,13 @@ from datetime import timedelta
 from decimal import Decimal
 
 import pytest
+from django.apps import apps
+from django.contrib import admin
 from django.contrib.admin.models import LogEntry
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.urls import reverse
+from django.test import RequestFactory
 from django.utils import timezone
 
 from saas.billing import accessible_companies, asaas_environment, company_billing_available, number_billing_available
@@ -13,6 +16,18 @@ from saas.models import BillingCheckout, CatalogCategory, CatalogItem, Company, 
 
 
 pytestmark = pytest.mark.django_db
+
+
+def test_superuser_sees_every_saas_model_in_admin(tenant_data):
+    superuser = get_user_model().objects.create_superuser("all-models", password="test")
+    request = RequestFactory().get("/admin/")
+    request.user = superuser
+    listed = {
+        item["model"]
+        for app in admin.site.get_app_list(request)
+        for item in app["models"]
+    }
+    assert set(apps.get_app_config("saas").get_models()) <= listed
 
 
 def admin_action(client, superuser, action, company):

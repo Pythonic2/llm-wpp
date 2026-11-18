@@ -31,6 +31,22 @@ def fake_assets(phone_id="123456"):
 
 
 @pytest.mark.django_db
+def test_config_reports_only_missing_variable_names(client, tenant_data, settings):
+    configure(settings)
+    settings.META_APP_ID = ""
+    settings.WHATSAPP_TOKEN_ENCRYPTION_KEY = ""
+    client.force_login(tenant_data["user"])
+    config_url, _ = urls(tenant_data["company"])
+    response = client.get(config_url)
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert "META_APP_ID" in detail
+    assert "WHATSAPP_TOKEN_ENCRYPTION_KEY" in detail
+    assert "test-secret" not in detail
+    assert not EmbeddedSignupAttempt.objects.exists()
+
+
+@pytest.mark.django_db
 @patch("saas.api.request_coexistence_sync")
 @patch("saas.api.register_cloud_api_number")
 @patch("saas.api.subscribe_app_to_waba")

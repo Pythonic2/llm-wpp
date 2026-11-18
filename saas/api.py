@@ -549,9 +549,13 @@ class EmbeddedSignupConfigView(APIView):
 
     def get(self, request, company_id):
         company, _ = _company_for_request(request, company_id, "admin")
-        if not all((settings.META_APP_ID, settings.META_EMBEDDED_SIGNUP_CONFIG_ID,
-                    settings.WHATSAPP_TOKEN_ENCRYPTION_KEY, settings.WHATSAPP_APP_SECRET)):
-            raise ValidationError({"detail": "Embedded Signup ainda não está configurado no servidor."})
+        required = (
+            "META_APP_ID", "META_EMBEDDED_SIGNUP_CONFIG_ID",
+            "WHATSAPP_TOKEN_ENCRYPTION_KEY", "WHATSAPP_APP_SECRET",
+        )
+        missing = [name for name in required if not getattr(settings, name)]
+        if missing:
+            raise ValidationError({"detail": f"Embedded Signup sem configuração no servidor: {', '.join(missing)}."})
         EmbeddedSignupAttempt.objects.filter(expires_at__lt=timezone.now() - timedelta(days=1)).delete()
         attempt = EmbeddedSignupAttempt.objects.create(
             company=company, user=request.user, expires_at=timezone.now() + timedelta(minutes=40),
