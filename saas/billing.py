@@ -1,6 +1,8 @@
 """Gest Tech subscriptions. Commercial sales made by tenants never enter this module."""
 
 import uuid
+import logging
+import re
 from datetime import date, datetime, timedelta, time
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -15,10 +17,15 @@ from rest_framework.exceptions import ValidationError
 from .models import BillingCheckout, BillingCustomer, BillingEvent, Company, WhatsAppNumber
 
 PAYMENT_GRACE = timedelta(days=7)
+logger = logging.getLogger(__name__)
 
 
 class BillingProviderError(Exception):
-    pass
+    def __init__(self, message, *, definitive=False, status_code=None, error_codes=()):
+        super().__init__(message)
+        self.definitive = definitive
+        self.status_code = status_code
+        self.error_codes = tuple(error_codes)
 
 
 def asaas_environment():
@@ -58,6 +65,41 @@ class AsaasClient:
             if not isinstance(data, dict):
                 raise ValueError("Resposta inválida")
             return data
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            try:
+                payload = exc.response.json()
+            except ValueError:
+                payload = {}
+            codes = tuple(
+                str(item.get("code"))[:64] for item in payload.get("errors", [])
+                if isinstance(item, dict) and isinstance(item.get("code"), str)
+                and re.fullmatch(r"[A-Za-z_]{1,64}", item["code"])
+            )[:5] if isinstance(payload, dict) and isinstance(payload.get("errors"), list) else ()
+            logger.warning("Asaas request rejected: operation=%s %s status=%s codes=%s",
+                           method, path.split("/")[1], status_code, codes)
+            # HTTP 400/401/403/404/422 mean the provider rejected the request
+            # before creating a checkout. Timeouts and server errors remain ambiguous.
+            definitive = status_code in {400, 401, 403, 404, 422}
+            registration_blocked = (
+                method == "POST" and path == "/checkouts" and status_code == 400
+                and isinstance(payload, dict) and isinstance(payload.get("errors"), list)
+                and any(
+                    isinstance(item, dict) and item.get("code") == "invalid_object"
+                    and isinstance(item.get("description"), str)
+                    and "A criação do checkout está desabilitada" in item["description"]
+                    and "Regularize a situação cadastral" in item["description"]
+                    for item in payload["errors"]
+                )
+            )
+            if registration_blocked:
+                detail = "Pagamento indisponível: a conta recebedora precisa regularizar o cadastro no Asaas"
+            else:
+                detail = f"Não foi possível confirmar a operação no Asaas (HTTP {status_code})"
+                if codes:
+                    detail += f": {', '.join(codes)}"
+            raise BillingProviderError(detail + ".", definitive=definitive,
+                                       status_code=status_code, error_codes=codes) from exc
         except (httpx.HTTPError, ValueError) as exc:
             # A resposta pode conter dados pessoais ou detalhes da chave: nunca propagá-la ao cliente.
             raise BillingProviderError("Não foi possível confirmar a operação no Asaas.") from exc
@@ -147,17 +189,23 @@ def provision_checkout(checkout):
             raise BillingProviderError("Compra em conciliação. Contate o suporte antes de tentar novamente.")
         checkout.checkout_started_at = timezone.now()
         checkout.save(update_fields=["checkout_started_at", "updated_at"])
+    checkout_create_attempted = False
     try:
         profile = BillingCustomer.objects.get(user=checkout.user)
         customer_id = ensure_customer(profile)
-        result = client.request("POST", "/checkouts", json=checkout_payload(checkout, customer_id))
+        payload = checkout_payload(checkout, customer_id)
+        checkout_create_attempted = True
+        result = client.request("POST", "/checkouts", json=payload)
         checkout_id = result.get("id")
         try:
             uuid.UUID(str(checkout_id))
         except (ValueError, TypeError):
             raise BillingProviderError("Checkout Asaas não confirmado.")
-    except BillingProviderError:
-        BillingCheckout.objects.filter(pk=checkout.pk, status=BillingCheckout.Status.PENDING).update(status=BillingCheckout.Status.REVIEW)
+    except BillingProviderError as exc:
+        if not checkout_create_attempted or exc.definitive:
+            BillingCheckout.objects.filter(pk=checkout.pk, status=BillingCheckout.Status.PENDING).update(checkout_started_at=None)
+        else:
+            BillingCheckout.objects.filter(pk=checkout.pk, status=BillingCheckout.Status.PENDING).update(status=BillingCheckout.Status.REVIEW)
         raise
     checkout.asaas_checkout_id = str(checkout_id)
     checkout.checkout_url = checkout_link(checkout)

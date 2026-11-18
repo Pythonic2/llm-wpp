@@ -5,6 +5,7 @@ from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
+import httpx
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core import signing
@@ -101,6 +102,45 @@ def test_asaas_rejects_mismatched_key_and_api_environment(settings):
     settings.ASAAS_BASE_URL = "https://api.asaas.com/v3"
     with pytest.raises(BillingProviderError):
         AsaasClient()
+
+
+def test_asaas_validation_error_is_definitive_without_leaking_response(settings, caplog):
+    settings.ASAAS_API_KEY = "sandbox-test-token"
+    settings.ASAAS_BASE_URL = "https://api-sandbox.asaas.com/v3"
+    response = httpx.Response(
+        400,
+        json={"errors": [{"code": "invalid_dueDate", "description": "CPF 52998224725 e maria@example.com"}]},
+        request=httpx.Request("POST", "https://api-sandbox.asaas.com/v3/checkouts"),
+    )
+    with patch("saas.billing.httpx.request", return_value=response):
+        with pytest.raises(BillingProviderError) as caught:
+            AsaasClient().request("POST", "/checkouts", json={})
+    assert caught.value.definitive
+    assert caught.value.status_code == 400
+    assert caught.value.error_codes == ("invalid_dueDate",)
+    assert "52998224725" not in str(caught.value)
+    assert "maria@example.com" not in str(caught.value)
+    assert "sandbox-test-token" not in str(caught.value)
+    assert "52998224725" not in caplog.text
+    assert "maria@example.com" not in caplog.text
+    assert "sandbox-test-token" not in caplog.text
+
+
+def test_asaas_registration_block_gives_actionable_safe_message(settings, caplog):
+    settings.ASAAS_API_KEY = "sandbox-test-token"
+    settings.ASAAS_BASE_URL = "https://api-sandbox.asaas.com/v3"
+    response = httpx.Response(
+        400,
+        json={"errors": [{"code": "invalid_object", "description":
+                         "A criação do checkout está desabilitada. Regularize a situação cadastral."}]},
+        request=httpx.Request("POST", "https://api-sandbox.asaas.com/v3/checkouts"),
+    )
+    with patch("saas.billing.httpx.request", return_value=response):
+        with pytest.raises(BillingProviderError) as caught:
+            AsaasClient().request("POST", "/checkouts", json={})
+    assert caught.value.definitive
+    assert "conta recebedora precisa regularizar" in str(caught.value)
+    assert "A criação do checkout está desabilitada" not in caplog.text
 
 
 @pytest.mark.django_db
@@ -331,6 +371,134 @@ def test_review_with_asaas_email_stays_blocked_for_manual_reconciliation(client,
     assert BillingCheckout.objects.filter(kind=BillingCheckout.Kind.EXTRA_COMPANY).count() == 1
     user.refresh_from_db()
     assert user.email == ""
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("retry_key", ["rejected-key", "fresh-key"])
+def test_definitive_checkout_rejection_reuses_company_on_retry(client, asaas_mock, retry_key):
+    user, _ = legacy_owner()
+    user.email = "owner@example.com"
+    user.save(update_fields=["email"])
+    legacy_profile(user, asaas_customer_id="cus_sandbox_test")
+    client.force_login(user)
+    attempts = []
+
+    def provider(_self, method, path, *, json=None, params=None):
+        if (method, path) == ("GET", "/customers/cus_sandbox_test"):
+            return {"id": "cus_sandbox_test", "email": user.email}
+        if (method, path) == ("POST", "/checkouts"):
+            attempts.append(json)
+            if len(attempts) == 1:
+                raise BillingProviderError("Asaas recusou o checkout.", definitive=True, status_code=400)
+            return {"id": str(uuid.uuid4())}
+        raise AssertionError((method, path))
+
+    url = reverse("api-billing-extra-company")
+    before = Company.objects.count()
+    with patch("saas.billing.AsaasClient.request", provider):
+        rejected = post_json(client, url, {"company_name": "Nova empresa"}, HTTP_IDEMPOTENCY_KEY="rejected-key")
+        assert rejected.status_code == 503
+        checkout = BillingCheckout.objects.get(pk=rejected.json()["id"])
+        assert checkout.status == BillingCheckout.Status.PENDING
+        assert checkout.checkout_started_at is None
+        assert checkout.asaas_checkout_id is None
+        retried = post_json(client, url, {"company_name": "Nova empresa"}, HTTP_IDEMPOTENCY_KEY=retry_key)
+    assert retried.status_code == 201, retried.content
+    assert retried.json()["id"] == str(checkout.pk)
+    assert retried.json()["checkout_url"].startswith("https://sandbox.asaas.com/")
+    assert Company.objects.count() == before + 1
+    assert len(attempts) == 2
+
+
+@pytest.mark.django_db
+def test_signup_retries_definitive_checkout_rejection_without_duplicate_account(client, asaas_mock):
+    attempts = []
+
+    def provider(_self, method, path, *, json=None, params=None):
+        if (method, path) == ("GET", "/customers"):
+            return {"data": []}
+        if (method, path) == ("POST", "/customers"):
+            return {"id": "cus_sandbox_test", "email": json["email"]}
+        if (method, path) == ("GET", "/customers/cus_sandbox_test"):
+            return {"id": "cus_sandbox_test", "email": "maria@example.com"}
+        if (method, path) == ("POST", "/checkouts"):
+            attempts.append(json)
+            if len(attempts) == 1:
+                raise BillingProviderError("Asaas recusou o checkout.", definitive=True, status_code=400)
+            return {"id": str(uuid.uuid4())}
+        raise AssertionError((method, path))
+
+    with patch("saas.billing.AsaasClient.request", provider):
+        rejected = post_json(client, reverse("api-public-signup"), signup_payload())
+        assert rejected.status_code == 503
+        checkout = BillingCheckout.objects.get(pk=rejected.json()["id"])
+        assert checkout.status == BillingCheckout.Status.PENDING
+        assert checkout.checkout_started_at is None
+        retried = post_json(client, reverse("api-public-signup"), signup_payload())
+    assert retried.status_code == 201
+    assert retried.json()["id"] == str(checkout.pk)
+    assert Company.objects.count() == 1
+    assert get_user_model().objects.filter(email="maria@example.com").count() == 1
+    assert len(attempts) == 2
+
+
+@pytest.mark.django_db
+def test_extra_number_reuses_pending_checkout_after_definitive_rejection(client, asaas_mock):
+    user, company = legacy_owner()
+    user.email = "owner@example.com"
+    user.save(update_fields=["email"])
+    legacy_profile(user, asaas_customer_id="cus_sandbox_test")
+    client.force_login(user)
+    attempts = []
+
+    def provider(_self, method, path, *, json=None, params=None):
+        if (method, path) == ("GET", "/customers/cus_sandbox_test"):
+            return {"id": "cus_sandbox_test", "email": user.email}
+        if (method, path) == ("POST", "/checkouts"):
+            attempts.append(json)
+            if len(attempts) == 1:
+                raise BillingProviderError("Asaas recusou o checkout.", definitive=True, status_code=400)
+            return {"id": str(uuid.uuid4())}
+        raise AssertionError((method, path))
+
+    url = reverse("api-billing-extra-number", args=[company.pk])
+    with patch("saas.billing.AsaasClient.request", provider):
+        rejected = post_json(client, url, {}, HTTP_IDEMPOTENCY_KEY="slot-rejected")
+        assert rejected.status_code == 503
+        retried = post_json(client, url, {}, HTTP_IDEMPOTENCY_KEY="slot-retry")
+    assert retried.status_code == 201
+    assert retried.json()["id"] == rejected.json()["id"]
+    assert BillingCheckout.objects.filter(kind=BillingCheckout.Kind.EXTRA_NUMBER).count() == 1
+    assert len(attempts) == 2
+
+
+@pytest.mark.django_db
+def test_ambiguous_checkout_failure_stays_in_review(client, asaas_mock):
+    user, _ = legacy_owner()
+    user.email = "owner@example.com"
+    user.save(update_fields=["email"])
+    legacy_profile(user, asaas_customer_id="cus_sandbox_test")
+    client.force_login(user)
+    calls = []
+
+    def provider(_self, method, path, *, json=None, params=None):
+        if (method, path) == ("GET", "/customers/cus_sandbox_test"):
+            return {"id": "cus_sandbox_test", "email": user.email}
+        if (method, path) == ("POST", "/checkouts"):
+            calls.append(path)
+            raise BillingProviderError("Falha de rede.")
+        raise AssertionError((method, path))
+
+    url = reverse("api-billing-extra-company")
+    with patch("saas.billing.AsaasClient.request", provider):
+        result = post_json(client, url, {"company_name": "Nova empresa"}, HTTP_IDEMPOTENCY_KEY="network-key")
+        assert result.status_code == 503
+        checkout = BillingCheckout.objects.get(pk=result.json()["id"])
+        assert checkout.status == BillingCheckout.Status.REVIEW
+        assert checkout.checkout_started_at is not None
+        same_key = post_json(client, url, {"company_name": "Nova empresa"}, HTTP_IDEMPOTENCY_KEY="network-key")
+    assert same_key.status_code == 400
+    assert calls == ["/checkouts"]
 
 
 @pytest.mark.django_db

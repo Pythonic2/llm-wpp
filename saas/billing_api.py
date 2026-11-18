@@ -168,6 +168,13 @@ def _provision_response(checkout):
     return Response(_response(checkout), status=status.HTTP_201_CREATED)
 
 
+def _existing_checkout_response(checkout):
+    if (checkout.status == BillingCheckout.Status.PENDING
+            and not checkout.asaas_checkout_id and not checkout.checkout_started_at):
+        return _provision_response(checkout)
+    return Response(_response(checkout), status=status.HTTP_200_OK)
+
+
 class PublicSignupView(APIView):
     permission_classes = (AllowAny,)
     throttle_classes = (ScopedRateThrottle,)
@@ -208,7 +215,7 @@ class PublicSignupView(APIView):
                                 asaas_environment=asaas_environment(),
                             ).order_by("-created_at").first()
                             if current:
-                                return Response(_response(current), status=status.HTTP_200_OK)
+                                return _existing_checkout_response(current)
                             if previous.status in {BillingCheckout.Status.PENDING, BillingCheckout.Status.REVIEW}:
                                 previous.status = BillingCheckout.Status.EXPIRED
                                 previous.save(update_fields=["status", "updated_at"])
@@ -221,7 +228,7 @@ class PublicSignupView(APIView):
                             queue_verification_email(existing_user.billing_customer.pk)
                         return _provision_response(checkout)
                     queue_verification_email(existing_user.billing_customer.pk)
-                    return Response(_response(existing_checkout), status=status.HTTP_200_OK)
+                    return _existing_checkout_response(existing_checkout)
             raise ValidationError({"email": "Este e-mail já está cadastrado. Entre na sua conta ou contate o suporte."})
         try:
             with transaction.atomic():
@@ -381,6 +388,27 @@ def _existing_request(user, request_key, request_hash):
     return checkout
 
 
+def _recover_pending_checkout(user, *, kind, request_key, request_hash, company_name=None, company_id=None):
+    """Reuse a checkout whose provider creation was definitively rejected."""
+    query = BillingCheckout.objects.select_for_update().filter(
+        user=user, kind=kind, status=BillingCheckout.Status.PENDING,
+        asaas_checkout_id__isnull=True, checkout_started_at__isnull=True,
+        asaas_environment=asaas_environment(),
+    )
+    if company_name is not None:
+        query = query.filter(company__name=company_name)
+    if company_id is not None:
+        query = query.filter(company_id=company_id)
+    with transaction.atomic():
+        checkout = query.order_by("-created_at").first()
+        if checkout is None:
+            return None
+        checkout.request_key = request_key
+        checkout.request_hash = request_hash
+        checkout.save(update_fields=["request_key", "request_hash", "updated_at"])
+        return checkout
+
+
 class ExtraCompanyCheckoutView(APIView):
     permission_classes = (IsAuthenticated,)
     throttle_classes = (ScopedRateThrottle,)
@@ -402,7 +430,13 @@ class ExtraCompanyCheckoutView(APIView):
             return recovered
         existing = _existing_request(request.user, request_key, request_hash)
         if existing:
-            return Response(_response(existing))
+            return _existing_checkout_response(existing)
+        pending = _recover_pending_checkout(
+            request.user, kind=BillingCheckout.Kind.EXTRA_COMPANY,
+            request_key=request_key, request_hash=request_hash, company_name=values["company_name"],
+        )
+        if pending:
+            return _provision_response(pending)
         try:
             with transaction.atomic():
                 _set_billing_email(request.user, values.get("billing_email"))
@@ -417,7 +451,7 @@ class ExtraCompanyCheckoutView(APIView):
         except IntegrityError:
             existing = _existing_request(request.user, request_key, request_hash)
             if existing:
-                return Response(_response(existing))
+                return _existing_checkout_response(existing)
             raise ValidationError({"detail": "Compra já em andamento. Consulte sua lista de empresas."})
         return _provision_response(checkout)
 
@@ -454,7 +488,13 @@ class ExtraNumberCheckoutView(APIView):
             return recovered
         existing = _existing_request(request.user, request_key, request_hash)
         if existing:
-            return Response(_response(existing))
+            return _existing_checkout_response(existing)
+        pending = _recover_pending_checkout(
+            request.user, kind=BillingCheckout.Kind.EXTRA_NUMBER,
+            request_key=request_key, request_hash=request_hash, company_id=company_id,
+        )
+        if pending:
+            return _provision_response(pending)
         try:
             with transaction.atomic():
                 _set_billing_email(request.user, serializer.validated_data.get("billing_email"))
@@ -467,7 +507,7 @@ class ExtraNumberCheckoutView(APIView):
         except IntegrityError:
             existing = _existing_request(request.user, request_key, request_hash)
             if existing:
-                return Response(_response(existing))
+                return _existing_checkout_response(existing)
             raise ValidationError({"detail": "Compra já em andamento. Atualize a página."})
         return _provision_response(checkout)
 
