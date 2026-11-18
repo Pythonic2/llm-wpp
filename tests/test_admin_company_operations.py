@@ -12,13 +12,14 @@ from django.test import RequestFactory
 from django.utils import timezone
 
 from saas.billing import accessible_companies, asaas_environment, company_billing_available, number_billing_available
-from saas.models import BillingCheckout, CatalogCategory, CatalogItem, Company, PlanPriceRevision, Sale
+from saas.admin import BillingAuditAdmin, BusinessUnitReviewAdmin, PlanVersionAdmin
+from saas.models import BillingCheckout, CatalogCategory, CatalogItem, Company, KnowledgeChunk, PlanPriceRevision, Sale
 
 
 pytestmark = pytest.mark.django_db
 
 
-def test_superuser_sees_every_saas_model_in_admin(tenant_data):
+def test_superuser_can_view_change_delete_every_saas_model_in_admin(tenant_data):
     superuser = get_user_model().objects.create_superuser("all-models", password="test")
     request = RequestFactory().get("/admin/")
     request.user = superuser
@@ -28,6 +29,24 @@ def test_superuser_sees_every_saas_model_in_admin(tenant_data):
         for item in app["models"]
     }
     assert set(apps.get_app_config("saas").get_models()) <= listed
+    for model, model_admin in admin.site._registry.items():
+        if model._meta.app_label == "saas":
+            assert model_admin.has_view_permission(request), model.__name__
+            assert model_admin.has_change_permission(request), model.__name__
+            assert model_admin.has_delete_permission(request), model.__name__
+            assert model_admin.get_form(request).base_fields, model.__name__
+    chunk_form = admin.site._registry[KnowledgeChunk].get_form(request)
+    assert {"content", "embedding"} <= set(chunk_form.base_fields)
+
+    staff = get_user_model().objects.create_user("staff-all-permissions", password="test", is_staff=True)
+    staff.user_permissions.add(*Permission.objects.filter(content_type__app_label="saas"))
+    request.user = staff
+    assert not admin.site._registry[Company].has_delete_permission(request)
+    for model, model_admin in admin.site._registry.items():
+        if isinstance(model_admin, (BillingAuditAdmin, BusinessUnitReviewAdmin, PlanVersionAdmin)):
+            assert not model_admin.has_view_permission(request), model.__name__
+            assert not model_admin.has_change_permission(request), model.__name__
+            assert not model_admin.has_delete_permission(request), model.__name__
 
 
 def admin_action(client, superuser, action, company):
@@ -145,7 +164,7 @@ def test_staff_cannot_grant_trial_or_archive_with_forged_admin_post(client, tena
     assert membership.role == "admin"
 
 
-def test_superuser_can_inspect_billing_history_without_editing_it(client, tenant_data):
+def test_only_superuser_can_edit_and_request_deletion_of_billing_history(client, tenant_data):
     checkout = BillingCheckout.objects.create(
         company=tenant_data["company"], user=tenant_data["user"],
         kind=BillingCheckout.Kind.FIRST_COMPANY, amount=Decimal("249.90"),
@@ -153,10 +172,34 @@ def test_superuser_can_inspect_billing_history_without_editing_it(client, tenant
     superuser = get_user_model().objects.create_superuser("super", password="test")
     client.force_login(superuser)
     assert client.get(reverse("admin:saas_billingcheckout_changelist")).status_code == 200
-    assert client.get(reverse("admin:saas_billingcheckout_change", args=[checkout.pk])).status_code == 200
-    assert client.post(reverse("admin:saas_billingcheckout_change", args=[checkout.pk]), {"status": "paid"}).status_code == 403
+    change_url = reverse("admin:saas_billingcheckout_change", args=[checkout.pk])
+    delete_url = reverse("admin:saas_billingcheckout_delete", args=[checkout.pk])
+    assert client.get(change_url).status_code == 200
+    assert client.post(change_url, {
+        "user": str(checkout.user_id), "company": str(checkout.company_id),
+        "kind": checkout.kind, "status": BillingCheckout.Status.REVIEW,
+        "amount": "249.90", "asaas_environment": checkout.asaas_environment,
+        "_save": "Salvar",
+    }).status_code == 302
     checkout.refresh_from_db()
-    assert checkout.status == BillingCheckout.Status.PENDING
+    assert checkout.status == BillingCheckout.Status.REVIEW
+    assert client.get(delete_url).status_code == 200
+
+    staff = tenant_data["user"]
+    staff.is_staff = True
+    staff.save(update_fields=["is_staff"])
+    staff.user_permissions.add(*Permission.objects.filter(codename__in=(
+        "view_billingcheckout", "change_billingcheckout", "delete_billingcheckout",
+    )))
+    client.force_login(staff)
+    assert client.get(change_url).status_code == 403
+    assert client.get(delete_url).status_code == 403
+    assert client.post(delete_url, {"post": "yes"}).status_code == 403
+    assert BillingCheckout.objects.filter(pk=checkout.pk).exists()
+
+    client.force_login(superuser)
+    assert client.post(delete_url, {"post": "yes"}).status_code == 302
+    assert not BillingCheckout.objects.filter(pk=checkout.pk).exists()
 
 
 def test_manual_catalog_item_rejects_cross_company_relations(tenant_data):

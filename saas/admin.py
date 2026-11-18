@@ -75,8 +75,7 @@ class CompanyAdmin(admin.ModelAdmin):
         return actions
 
     def has_delete_permission(self, request, obj=None):
-        # Preserve sales and billing history; use archive_companies instead.
-        return False
+        return request.user.is_superuser and super().has_delete_permission(request, obj)
 
     def has_add_permission(self, request):
         # Company creation controls billing entitlement.
@@ -146,7 +145,7 @@ class CompanyAdmin(admin.ModelAdmin):
 
 
 class BillingAuditAdmin(admin.ModelAdmin):
-    """Expose provider records for support without forging payment state."""
+    """Allow only superusers to inspect and manage operational records."""
 
     def has_module_permission(self, request):
         return request.user.is_superuser
@@ -158,13 +157,10 @@ class BillingAuditAdmin(admin.ModelAdmin):
         return False
 
     def has_change_permission(self, request, obj=None):
-        return False
+        return request.user.is_superuser and super().has_change_permission(request, obj)
 
     def has_delete_permission(self, request, obj=None):
-        return False
-
-    def get_readonly_fields(self, request, obj=None):
-        return tuple(field.name for field in self.model._meta.fields)
+        return request.user.is_superuser and super().has_delete_permission(request, obj)
 
 
 @admin.register(BillingCheckout)
@@ -256,7 +252,7 @@ class PlanVersionAdmin(admin.ModelAdmin):
     def has_view_permission(self, request, obj=None): return request.user.is_superuser
     def has_add_permission(self, request): return request.user.is_superuser
     def has_change_permission(self, request, obj=None): return request.user.is_superuser
-    def has_delete_permission(self, request, obj=None): return False
+    def has_delete_permission(self, request, obj=None): return request.user.is_superuser
 
     def get_readonly_fields(self, request, obj=None):
         return self.readonly_fields + (("code", "version") if obj else ())
@@ -300,7 +296,7 @@ class BusinessUnitReviewAdmin(admin.ModelAdmin):
         return request.user.is_superuser
 
     def has_delete_permission(self, request, obj=None):
-        return False
+        return request.user.is_superuser
 
     class Form(forms.ModelForm):
         class Meta:
@@ -442,7 +438,7 @@ class KnowledgeDocumentAdmin(TenantAdmin):
 @admin.register(KnowledgeChunk)
 class KnowledgeChunkAdmin(TenantAdmin):
     list_display = ("document", "position", "company")
-    readonly_fields = ("company", "knowledge_base", "document", "position", "content", "embedding", "created_at")
+    readonly_fields = ("company", "knowledge_base", "document", "position", "created_at")
     def has_add_permission(self, request): return False
 
 
