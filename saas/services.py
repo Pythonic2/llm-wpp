@@ -622,7 +622,7 @@ def analyze_sales_conversation(conversation_id):
     )
     messages.reverse()
     transcript = "\n".join(
-        f"{'CLIENTE' if message.direction == Message.Direction.INBOUND else 'ATENDENTE'}: {message.text}"
+        f"{'CLIENTE' if message.direction == Message.Direction.INBOUND else 'ATENDENTE'} [ID {message.pk}]: {message.text}"
         for message in messages
     )
     previous_context = []
@@ -645,8 +645,9 @@ Classifique a intenção de compra:
 
 Não trate cordialidade isolada como intenção de compra. Baseie cada sinal nos itens conversados.
 Considere order_requested=true somente quando o cliente solicitar concretamente uma compra, encomenda ou reserva e já houver ao menos item/serviço e quantidade ou escopo. Não use para mera cotação ou pergunta de preço.
+Se houver pedido, indique em order_source_message_id o ID da mensagem do CLIENTE que contém a solicitação concreta. Se a solicitação for a mesma já mencionada antes, mantenha o ID daquela mensagem mesmo após respostas posteriores. Se não houver mensagem de origem clara, use null e order_requested=false.
 Retorne apenas JSON válido neste formato:
-{{"temperature":"hot|warm|cold","score":0,"summary":"resumo curto","buying_signals":["evidência"],"objections":["objeção"],"recommended_action":"próxima ação objetiva","order_requested":false,"order":{{"items":[{{"name":"item","quantity":"quantidade","unit_price":null}}],"total":null,"requested_for":"data ou prazo","notes":"observações","summary":"resumo do pedido"}}}}
+{{"temperature":"hot|warm|cold","score":0,"summary":"resumo curto","buying_signals":["evidência"],"objections":["objeção"],"recommended_action":"próxima ação objetiva","order_requested":false,"order_source_message_id":null,"order":{{"items":[{{"name":"item","quantity":"quantidade","unit_price":null}}],"total":null,"requested_for":"data ou prazo","notes":"observações","summary":"resumo do pedido"}}}}
 O score deve ser de 0 a 100.
 
 CONTEXTO COMERCIAL ANTERIOR:
@@ -682,6 +683,10 @@ CONVERSA:
     result["summary"] = str(result.get("summary", ""))[:2000]
     result["recommended_action"] = str(result.get("recommended_action", ""))[:500]
     result["order_requested"] = result.get("order_requested") is True
+    source_id = result.get("order_source_message_id")
+    result["order_source_message_id"] = (
+        source_id if type(source_id) is int and source_id > 0 else None
+    )
     order = result.get("order") if isinstance(result.get("order"), dict) else {}
     items = order.get("items", []) if isinstance(order.get("items", []), list) else []
     result["order"] = {

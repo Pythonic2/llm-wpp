@@ -251,9 +251,11 @@ def analyze_conversation(conversation_id):
             ]
         )
         if analysis.get("order_requested"):
+            source_id = analysis.get("order_source_message_id")
             source = Message.objects.filter(
-                conversation=conversation, direction=Message.Direction.INBOUND
-            ).order_by("-created_at", "-pk").first()
+                pk=source_id, company=conversation.company, conversation=conversation,
+                direction=Message.Direction.INBOUND, message_type="text",
+            ).first() if type(source_id) is int and source_id > 0 else None
             if source is not None:
                 order_data = analysis.get("order", {})
                 try:
@@ -276,6 +278,8 @@ def analyze_conversation(conversation_id):
                 )
                 if created:
                     transaction.on_commit(lambda order_id=order.pk: notify_pending_order.delay(str(order_id)))
+            else:
+                logger.warning("Pedido ignorado por mensagem de origem inválida; conversation_id=%s", conversation.pk)
         if should_notify_hot_lead:
             transaction.on_commit(lambda: notify_hot_lead.delay(conversation.pk))
 

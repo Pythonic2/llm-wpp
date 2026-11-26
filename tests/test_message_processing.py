@@ -3,7 +3,7 @@ from django.utils import timezone
 
 import pytest
 
-from saas.models import Conversation, Message
+from saas.models import Conversation, Message, Order
 from saas.tasks import analyze_conversation, answer_inbound_message, notify_hot_lead
 from saas.tasks import is_explicit_payment_receipt
 
@@ -97,6 +97,61 @@ def test_sales_analysis_updates_follow_up(analysis, tenant_data):
     assert tenant_data["conversation"].lead_temperature == Conversation.LeadTemperature.HOT
     assert tenant_data["conversation"].purchase_intent_score == 91
     assert tenant_data["conversation"].next_follow_up_at is not None
+
+
+@patch("saas.tasks.notify_pending_order.delay")
+@patch("saas.tasks.analyze_sales_conversation")
+def test_order_analysis_deduplicates_by_request_message_after_rejection(
+    analysis, notify, tenant_data, django_capture_on_commit_callbacks,
+):
+    first = inbound(tenant_data, "wamid.order.first")
+    analysis.return_value = {
+        "temperature": "hot", "score": 90, "summary": "Cliente fez um pedido.",
+        "buying_signals": [], "objections": [], "recommended_action": "Revisar pedido.",
+        "order_requested": True, "order_source_message_id": first.pk,
+        "order": {"items": [{"name": "Leite", "quantity": "1"}], "summary": "Um leite"},
+    }
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    order = Order.objects.get(conversation=tenant_data["conversation"])
+    order.status = Order.Status.REJECTED
+    order.save(update_fields=["status"])
+
+    inbound(tenant_data, "wamid.order.followup")
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    assert Order.objects.filter(conversation=tenant_data["conversation"]).count() == 1
+    assert notify.call_count == 1
+
+    second = inbound(tenant_data, "wamid.order.second")
+    analysis.return_value["order_source_message_id"] = second.pk
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    assert Order.objects.filter(conversation=tenant_data["conversation"]).count() == 2
+    assert notify.call_count == 2
+
+
+@patch("saas.tasks.analyze_sales_conversation")
+def test_order_analysis_rejects_missing_or_cross_tenant_source(analysis, tenant_data):
+    analysis.return_value = {
+        "temperature": "hot", "score": 90, "summary": "Cliente fez um pedido.",
+        "buying_signals": [], "objections": [], "recommended_action": "Revisar pedido.",
+        "order_requested": True, "order_source_message_id": None,
+        "order": {"items": [{"name": "Leite", "quantity": "1"}]},
+    }
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    other_conversation = Conversation.objects.create(
+        company=tenant_data["company_b"], whatsapp_number=tenant_data["number_b"],
+        contact=tenant_data["contact_b"],
+    )
+    other_message = Message.objects.create(
+        company=tenant_data["company_b"], conversation=other_conversation,
+        external_id="wamid.other.order", direction=Message.Direction.INBOUND,
+        message_type="text", text="Quero um leite",
+    )
+    analysis.return_value["order_source_message_id"] = other_message.pk
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
 
 
 @patch("saas.tasks.notify_hot_lead.delay")

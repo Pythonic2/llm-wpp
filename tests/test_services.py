@@ -181,6 +181,39 @@ def test_sales_analysis_keeps_gemini_client_alive(client_factory, select_related
     config = client.models.generate_content.call_args.kwargs["config"]
     assert config.max_output_tokens == settings.GEMINI_ANALYSIS_MAX_OUTPUT_TOKENS
     assert config.response_mime_type == "application/json"
+    assert result["order_source_message_id"] is None
+
+
+@patch("saas.models.Message.objects.filter")
+@patch("saas.models.Conversation.objects.select_related")
+@patch("saas.services.gemini_client")
+def test_sales_analysis_requires_valid_order_source_id(client_factory, select_related, message_filter):
+    select_related.return_value.get.return_value = SimpleNamespace(
+        pk=7, company_id="company-test", contact=SimpleNamespace(name="Cliente"),
+        analysis_summary="", buying_signals=[], objections=[],
+    )
+    message_filter.return_value.exclude.return_value.order_by.return_value.__getitem__.return_value = [
+        SimpleNamespace(pk=42, direction="in", text="Quero um leite")
+    ]
+    client = Mock()
+    client.models.generate_content.return_value.text = (
+        '{"temperature":"hot","score":90,"summary":"Pedido de leite.",'
+        '"buying_signals":[],"objections":[],"recommended_action":"Revisar pedido.",'
+        '"order_requested":true,"order_source_message_id":42,"order":{"items":[]}}'
+    )
+    client_factory.return_value = client
+
+    result = analyze_sales_conversation(7)
+
+    assert result["order_source_message_id"] == 42
+    prompt = client.models.generate_content.call_args.kwargs["contents"]
+    assert "CLIENTE [ID 42]: Quero um leite" in prompt
+    client.models.generate_content.return_value.text = (
+        '{"temperature":"hot","score":90,"summary":"Pedido de leite.",'
+        '"buying_signals":[],"objections":[],"recommended_action":"Revisar pedido.",'
+        '"order_requested":true,"order_source_message_id":"42","order":{"items":[]}}'
+    )
+    assert analyze_sales_conversation(7)["order_source_message_id"] is None
 
 @patch("saas.services.httpx.post")
 def test_whatsapp_sender_uses_cloud_api(post, settings):
