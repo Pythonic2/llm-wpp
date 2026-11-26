@@ -200,3 +200,22 @@ def test_whatsapp_sender_normalizes_brazilian_mobile_before_sending(post, settin
     assert send_whatsapp_text(SimpleNamespace(phone_number_id="test-number"), "558398413751", "Resposta") == "wamid.out"
     assert post.call_count == 1
     assert post.call_args.kwargs["json"]["to"] == "5583998413751"
+
+
+@patch("saas.services.httpx.get")
+@patch("saas.services.access_token_for_number", return_value="test-token")
+def test_template_list_rejects_unapproved_or_variable_templates(token, get):
+    from saas.services import list_static_utility_templates
+
+    get.return_value.json.return_value = {"data": [
+        {"name": "pedido_pronto", "language": "pt_BR", "status": "APPROVED", "category": "UTILITY",
+         "components": [{"type": "BODY", "text": "Seu pedido está pronto."}]},
+        {"name": "pedido_variavel", "language": "pt_BR", "status": "APPROVED", "category": "UTILITY",
+         "components": [{"type": "BODY", "text": "Olá {{1}}"}]},
+        {"name": "promocao", "language": "pt_BR", "status": "APPROVED", "category": "MARKETING",
+         "components": [{"type": "BODY", "text": "Promoção"}]},
+    ]}
+    number = SimpleNamespace(business_account_id="123")
+    assert list_static_utility_templates(number) == [
+        {"name": "pedido_pronto", "language": "pt_BR", "body": "Seu pedido está pronto."},
+    ]

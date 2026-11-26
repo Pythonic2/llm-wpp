@@ -5,6 +5,7 @@ import pytest
 
 from saas.models import Conversation, Message
 from saas.tasks import analyze_conversation, answer_inbound_message, notify_hot_lead
+from saas.tasks import is_explicit_payment_receipt
 
 
 pytestmark = pytest.mark.django_db
@@ -60,6 +61,21 @@ def test_human_takeover_skips_ai(lock_factory, answer, tenant_data):
     message.refresh_from_db()
     assert message.ai_status == Message.AIStatus.SKIPPED
     answer.assert_not_called()
+
+
+@pytest.mark.parametrize("caption,filename,expected", [
+    ("Quero saber se este modelo serve", "produto.jpg", False),
+    ("", "catalogo.pdf", False),
+    ("Comprovante PIX", "arquivo.pdf", True),
+    ("", "recibo_pagamento.pdf", True),
+])
+def test_only_explicit_receipts_are_routed_as_payment(caption, filename, expected, tenant_data):
+    message = Message(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        direction=Message.Direction.INBOUND, message_type="document", text=caption,
+        raw_payload={"document": {"filename": filename}},
+    )
+    assert is_explicit_payment_receipt(message) is expected
 
 
 @patch("saas.tasks.analyze_sales_conversation")

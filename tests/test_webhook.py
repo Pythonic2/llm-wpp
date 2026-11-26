@@ -2,7 +2,7 @@ import hashlib, hmac, json
 from unittest.mock import patch
 import pytest
 from django.urls import reverse
-from saas.models import Message
+from saas.models import Conversation, Message, Order
 
 pytestmark = pytest.mark.django_db
 
@@ -90,3 +90,88 @@ def test_webhook_queues_received_document_with_caption(delay, analyze, attachmen
     delay.assert_called_once_with(message.pk)
     attachment.assert_called_once_with(message.pk)
     analyze.assert_not_called()
+
+
+@patch("saas.webhooks.analyze_conversation.delay")
+@patch("saas.webhooks.answer_inbound_message.delay")
+def test_new_message_reopens_closed_conversation_without_clearing_human_pause(
+    answer, analyze, client, settings, tenant_data, django_capture_on_commit_callbacks,
+):
+    settings.WHATSAPP_APP_SECRET = "secret"
+    conversation = tenant_data["conversation"]
+    conversation.status = Conversation.Status.CLOSED
+    conversation.ai_paused = True
+    conversation.save(update_fields=("status", "ai_paused"))
+    data = payload()
+    data["entry"][0]["changes"][0]["value"]["messages"][0].update(
+        id="wamid.return", **{"from": tenant_data["contact"].wa_id},
+    )
+    data["entry"][0]["changes"][0]["value"]["contacts"] = []
+    body = json.dumps(data).encode()
+    with django_capture_on_commit_callbacks(execute=True):
+        response = client.post(
+            reverse("whatsapp-webhook"), data=body, content_type="application/json",
+            HTTP_X_HUB_SIGNATURE_256=signature("secret", body),
+        )
+    assert response.status_code == 200
+    conversation.refresh_from_db()
+    assert conversation.status == Conversation.Status.OPEN
+    assert conversation.ai_paused is True
+    client.force_login(tenant_data["user"])
+    listed = client.get(reverse("api-conversations", args=[tenant_data["company"].pk]), {"status": ""})
+    assert conversation.pk in [item["id"] for item in listed.json()["results"]]
+
+
+@patch("saas.webhooks.analyze_conversation.delay")
+@patch("saas.webhooks.answer_inbound_message.delay")
+def test_webhook_without_profile_preserves_edited_contact_name(
+    answer, analyze, client, settings, tenant_data, django_capture_on_commit_callbacks,
+):
+    settings.WHATSAPP_APP_SECRET = "secret"
+    contact = tenant_data["contact"]
+    contact.name = "Nome escolhido pela equipe"
+    contact.save(update_fields=("name",))
+    data = payload()
+    data["entry"][0]["changes"][0]["value"]["contacts"] = []
+    data["entry"][0]["changes"][0]["value"]["messages"][0].update(
+        id="wamid.no-profile", **{"from": contact.wa_id},
+    )
+    body = json.dumps(data).encode()
+    with django_capture_on_commit_callbacks(execute=True):
+        response = client.post(
+            reverse("whatsapp-webhook"), data=body, content_type="application/json",
+            HTTP_X_HUB_SIGNATURE_256=signature("secret", body),
+        )
+    assert response.status_code == 200
+    contact.refresh_from_db()
+    assert contact.name == "Nome escolhido pela equipe"
+
+
+def test_delivery_failure_updates_order_notice_without_erasing_metadata(client, settings, tenant_data):
+    settings.WHATSAPP_APP_SECRET = "secret"
+    conversation = tenant_data["conversation"]
+    order = Order.objects.create(
+        company=tenant_data["company"], conversation=conversation,
+        status=Order.Status.APPROVED, customer_notice_status=Order.CustomerNoticeStatus.SENT,
+    )
+    message = Message.objects.create(
+        company=tenant_data["company"], conversation=conversation,
+        external_id="wamid.order-notice", direction=Message.Direction.OUTBOUND,
+        status=Message.Status.SENT, message_type="text", text="Pedido aprovado",
+        idempotency_key=f"order-decision:{order.pk}", raw_payload={"template_name": "keep"},
+    )
+    data = {"entry": [{"changes": [{"value": {
+        "metadata": {"phone_number_id": "meta-test-id"},
+        "statuses": [{"id": message.external_id, "status": "failed", "errors": [{"code": 131026}]}],
+    }}]}]}
+    body = json.dumps(data).encode()
+    response = client.post(
+        reverse("whatsapp-webhook"), data=body, content_type="application/json",
+        HTTP_X_HUB_SIGNATURE_256=signature("secret", body),
+    )
+    assert response.status_code == 200
+    order.refresh_from_db()
+    message.refresh_from_db()
+    assert order.customer_notice_status == Order.CustomerNoticeStatus.FAILED
+    assert message.status == Message.Status.FAILED
+    assert message.raw_payload["template_name"] == "keep"

@@ -1,6 +1,9 @@
 from django.contrib.auth import get_user_model
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
+from django.db.models.functions import Coalesce
+from datetime import timedelta
 from rest_framework import serializers
 
 from .models import (
@@ -134,6 +137,30 @@ class ContactSerializer(serializers.ModelSerializer):
 
 class WhatsAppNumberSerializer(serializers.ModelSerializer):
     business_unit_id = serializers.UUIDField(read_only=True)
+    last_inbound_at = serializers.SerializerMethodField()
+    last_outbound_at = serializers.SerializerMethodField()
+    outbound_failures_24h = serializers.SerializerMethodField()
+
+    def _last_message_at(self, obj, direction):
+        message = Message.objects.filter(
+            company_id=obj.company_id, conversation__whatsapp_number=obj,
+            direction=direction,
+        ).annotate(event_at=Coalesce("sent_at", "created_at")).order_by("-event_at", "-pk").first()
+        return message.event_at if message else None
+
+    def get_last_inbound_at(self, obj):
+        return self._last_message_at(obj, Message.Direction.INBOUND)
+
+    def get_last_outbound_at(self, obj):
+        return self._last_message_at(obj, Message.Direction.OUTBOUND)
+
+    def get_outbound_failures_24h(self, obj):
+        return Message.objects.filter(
+            company_id=obj.company_id, conversation__whatsapp_number=obj,
+            direction=Message.Direction.OUTBOUND, status=Message.Status.FAILED,
+            created_at__gte=timezone.now() - timedelta(hours=24),
+        ).count()
+
     class Meta:
         model = WhatsAppNumber
         fields = (
@@ -150,12 +177,13 @@ class WhatsAppNumberSerializer(serializers.ModelSerializer):
             "contacts_sync_request_id",
             "history_sync_request_id",
             "connection_error",
+            "last_inbound_at", "last_outbound_at", "outbound_failures_24h",
             "ai_enabled",
             "pause_ai_on_app_echo",
             "is_active",
             "created_at",
         )
-        read_only_fields = ("id", "business_account_name", "connection_mode", "connection_state", "connected_at", "last_synced_at", "contacts_sync_request_id", "history_sync_request_id", "connection_error", "created_at")
+        read_only_fields = ("id", "business_account_name", "connection_mode", "connection_state", "connected_at", "last_synced_at", "contacts_sync_request_id", "history_sync_request_id", "connection_error", "last_inbound_at", "last_outbound_at", "outbound_failures_24h", "created_at")
 
     def get_fields(self):
         fields = super().get_fields()
@@ -174,6 +202,7 @@ class WhatsAppNumberSerializer(serializers.ModelSerializer):
 
 class OrderSerializer(serializers.ModelSerializer):
     business_unit_id = serializers.UUIDField(read_only=True)
+    contact_id = serializers.IntegerField(source="conversation.contact_id", read_only=True)
     customer_name = serializers.CharField(source="conversation.contact.name", read_only=True)
     customer_phone = serializers.SerializerMethodField()
     approved_by = UserSerializer(read_only=True)
@@ -181,8 +210,9 @@ class OrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = (
-            "id", "business_unit_id", "conversation", "customer_name", "customer_phone", "status", "items",
+            "id", "business_unit_id", "conversation", "contact_id", "customer_name", "customer_phone", "status", "items",
             "total", "requested_for", "notes", "summary", "approved_by", "decided_at",
+            "customer_notice_status", "customer_notice_error", "customer_notice_sent_at",
             "created_at", "updated_at",
         )
         read_only_fields = fields

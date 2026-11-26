@@ -3,6 +3,7 @@
 import uuid
 import logging
 import re
+import calendar
 from datetime import date, datetime, timedelta, time
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -61,6 +62,8 @@ class AsaasClient:
                 headers={"access_token": self.key, "User-Agent": "GestTechCRM/1.0", "Accept": "application/json"},
             )
             response.raise_for_status()
+            if method == "DELETE" and not response.content:
+                return {"deleted": True}
             data = response.json()
             if not isinstance(data, dict):
                 raise ValueError("Resposta inválida")
@@ -223,6 +226,11 @@ def number_capacity(company):
         company=company, kind=BillingCheckout.Kind.EXTRA_NUMBER, status=BillingCheckout.Status.PAID,
         asaas_environment=asaas_environment(),
     ).filter(Q(overdue_since__isnull=True) | Q(overdue_since__gte=timezone.now() - PAYMENT_GRACE)).count()
+    paid_slots += BillingCheckout.objects.filter(
+        company=company, kind=BillingCheckout.Kind.EXTRA_NUMBER,
+        cancel_confirmed_at__isnull=False, cancel_access_until__gt=timezone.now(),
+        asaas_environment=asaas_environment(),
+    ).exclude(status=BillingCheckout.Status.PAID).count()
     return included + paid_slots
 
 
@@ -252,6 +260,12 @@ def company_billing_available(company):
         return True
     if trial_available(company):
         return True
+    if BillingCheckout.objects.filter(
+        company=company, kind__in=[BillingCheckout.Kind.FIRST_COMPANY, BillingCheckout.Kind.EXTRA_COMPANY],
+        cancel_confirmed_at__isnull=False, cancel_access_until__gt=timezone.now(),
+        asaas_environment=asaas_environment(),
+    ).exists():
+        return True
     if company.billing_status != Company.BillingStatus.ACTIVE:
         return False
     return BillingCheckout.objects.filter(
@@ -269,11 +283,88 @@ def accessible_companies():
         status=BillingCheckout.Status.PAID,
         asaas_environment=asaas_environment(),
     ).filter(Q(overdue_since__isnull=True) | Q(overdue_since__gte=timezone.now() - PAYMENT_GRACE)).values("company_id")
+    cancelled_entitled_ids = BillingCheckout.objects.filter(
+        kind__in=[BillingCheckout.Kind.FIRST_COMPANY, BillingCheckout.Kind.EXTRA_COMPANY],
+        cancel_confirmed_at__isnull=False, cancel_access_until__gt=now,
+        asaas_environment=asaas_environment(),
+    ).values("company_id")
     return Company.objects.filter(archived_at__isnull=True).filter(Q(billing_status=Company.BillingStatus.LEGACY) | Q(
         trial_expires_at__gt=now,
     ) | Q(
         billing_status=Company.BillingStatus.ACTIVE, pk__in=entitled_ids,
+    ) | Q(
+        pk__in=cancelled_entitled_ids,
     ))
+
+
+def _next_month(day):
+    year = day.year + (day.month == 12)
+    month = 1 if day.month == 12 else day.month + 1
+    return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
+
+
+def cancel_subscription_at_period_end(checkout):
+    """Stop future Asaas charges now while retaining the confirmed paid period."""
+    checkout = BillingCheckout.objects.select_related("user__billing_customer").get(pk=checkout.pk)
+    if checkout.cancel_confirmed_at:
+        return checkout
+    if checkout.cancel_requested_at:
+        raise BillingProviderError("Cancelamento em conciliação. Contate o suporte antes de tentar novamente.")
+    if checkout.status != BillingCheckout.Status.PAID or not checkout.asaas_subscription_id:
+        raise BillingProviderError("Assinatura paga ainda não conciliada com o Asaas.")
+    if checkout.asaas_environment != asaas_environment():
+        raise BillingProviderError("Ambiente Asaas divergente.")
+    client = AsaasClient()
+    subscription = client.request("GET", f"/subscriptions/{checkout.asaas_subscription_id}")
+    customer_id = checkout.user.billing_customer.asaas_customer_id
+    if subscription.get("customer") != customer_id or subscription.get("deleted") is True:
+        raise BillingProviderError("Assinatura não pertence ao cliente ou já foi encerrada.")
+    if subscription.get("cycle") != "MONTHLY" or Decimal(str(subscription.get("value", 0))) != checkout.amount:
+        raise BillingProviderError("Condições da assinatura divergentes; cancelamento requer revisão.")
+    payments = client.request("GET", f"/subscriptions/{checkout.asaas_subscription_id}/payments", params={"limit": 100})
+    if payments.get("hasMore") or not isinstance(payments.get("data"), list):
+        raise BillingProviderError("Histórico de pagamentos incompleto; cancelamento requer revisão.")
+    paid_dates = []
+    for payment in payments["data"]:
+        if (payment.get("customer") == customer_id and
+                Decimal(str(payment.get("value", 0))) == checkout.amount and
+                payment.get("status") in {"CONFIRMED", "RECEIVED"}):
+            try:
+                paid_dates.append(date.fromisoformat(str(payment["dueDate"])[:10]))
+            except (KeyError, ValueError):
+                raise BillingProviderError("Vencimento pago inválido no Asaas.") from None
+    if not paid_dates:
+        raise BillingProviderError("Período pago não identificado; cancelamento requer revisão.")
+    access_until = timezone.make_aware(datetime.combine(_next_month(max(paid_dates)), time.min))
+    if access_until <= timezone.now():
+        raise BillingProviderError("Período pago já encerrado; cancelamento requer revisão.")
+    with transaction.atomic():
+        checkout = BillingCheckout.objects.select_for_update().get(pk=checkout.pk)
+        if checkout.cancel_requested_at:
+            raise BillingProviderError("Cancelamento em conciliação.")
+        checkout.cancel_requested_at = timezone.now()
+        checkout.cancel_access_until = access_until
+        checkout.cancel_error = ""
+        checkout.save(update_fields=["cancel_requested_at", "cancel_access_until", "cancel_error", "updated_at"])
+    try:
+        client.request("DELETE", f"/subscriptions/{checkout.asaas_subscription_id}")
+    except BillingProviderError as exc:
+        BillingCheckout.objects.filter(pk=checkout.pk).update(
+            cancel_error=("Cancelamento rejeitado pelo Asaas." if exc.definitive else
+                          "Resultado incerto. Aguarde conciliação ou contate o suporte."),
+            cancel_requested_at=None if exc.definitive else checkout.cancel_requested_at,
+        )
+        raise
+    now = timezone.now()
+    with transaction.atomic():
+        checkout = BillingCheckout.objects.select_for_update().get(pk=checkout.pk)
+        checkout.cancel_confirmed_at = now
+        checkout.status = BillingCheckout.Status.REVOKED
+        checkout.cancel_error = ""
+        checkout.save(update_fields=["cancel_confirmed_at", "status", "cancel_error", "updated_at"])
+        if checkout.kind != BillingCheckout.Kind.EXTRA_NUMBER:
+            Company.objects.filter(pk=checkout.company_id).update(billing_status=Company.BillingStatus.SUSPENDED)
+    return checkout
 
 
 def assert_number_capacity(company, *, existing_number=None):
@@ -342,9 +433,11 @@ def reconcile_checkout(checkout_id):
                     Company.objects.filter(pk=checkout.company_id).update(billing_status=Company.BillingStatus.SUSPENDED)
         if subscription.get("status") != "ACTIVE" or subscription.get("deleted") is True:
             checkout.status = BillingCheckout.Status.REVOKED
+            if checkout.cancel_requested_at and checkout.cancel_access_until:
+                checkout.cancel_confirmed_at = timezone.now()
             if checkout.kind != BillingCheckout.Kind.EXTRA_NUMBER:
                 Company.objects.filter(pk=checkout.company_id).update(billing_status=Company.BillingStatus.SUSPENDED)
-        checkout.save(update_fields=["asaas_subscription_id", "last_due_date", "last_payment_id", "overdue_since", "status", "updated_at"])
+        checkout.save(update_fields=["asaas_subscription_id", "last_due_date", "last_payment_id", "overdue_since", "status", "cancel_confirmed_at", "updated_at"])
     return True
 
 
@@ -416,19 +509,25 @@ def process_asaas_event(payload):
                 elif event_type in {"PAYMENT_CONFIRMED", "PAYMENT_RECEIVED"}:
                     checkout.last_payment_id = str(payment.get("id", ""))[:80]
                     checkout.overdue_since = None
-            if event_type in {"PAYMENT_REFUNDED", "PAYMENT_CHARGEBACK_REQUESTED"} and checkout.status == BillingCheckout.Status.PAID:
+            if event_type in {"PAYMENT_REFUNDED", "PAYMENT_CHARGEBACK_REQUESTED"} and (
+                checkout.status == BillingCheckout.Status.PAID or checkout.cancel_confirmed_at
+            ):
                 payment_id = str(payment.get("id", ""))
                 if payment_id and (payment_id == checkout.last_payment_id or not checkout.last_payment_id):
                     checkout.status = BillingCheckout.Status.REVOKED
+                    checkout.cancel_access_until = None
                     if checkout.kind != BillingCheckout.Kind.EXTRA_NUMBER:
                         Company.objects.filter(pk=checkout.company_id).update(billing_status=Company.BillingStatus.SUSPENDED)
         if event_type in {"SUBSCRIPTION_INACTIVATED", "SUBSCRIPTION_DELETED"} and checkout.status == BillingCheckout.Status.PAID:
             checkout.status = BillingCheckout.Status.REVOKED
+            if event_type == "SUBSCRIPTION_DELETED" and checkout.cancel_requested_at and checkout.cancel_access_until:
+                checkout.cancel_confirmed_at = timezone.now()
             if checkout.kind != BillingCheckout.Kind.EXTRA_NUMBER:
                 Company.objects.filter(pk=checkout.company_id).update(billing_status=Company.BillingStatus.SUSPENDED)
         checkout.save(update_fields=[
             "asaas_checkout_id", "asaas_subscription_id", "status", "paid_at",
-            "last_payment_id", "last_due_date", "overdue_since", "updated_at",
+            "last_payment_id", "last_due_date", "overdue_since", "cancel_confirmed_at",
+            "cancel_access_until", "updated_at",
         ])
         event.checkout = checkout
         event.save(update_fields=["checkout"])

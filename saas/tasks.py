@@ -2,6 +2,8 @@ import hashlib
 import json
 import logging
 import mimetypes
+import re
+import unicodedata
 from datetime import datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -21,6 +23,7 @@ from .services import (
     answer_with_rag,
     analyze_sales_conversation,
     conversation_ai_lock,
+    customer_service_window,
     download_whatsapp_audio,
     download_whatsapp_attachment,
     embed_texts,
@@ -443,6 +446,18 @@ def _payment_receipt_notification_text(incoming):
     return "\n".join(lines)[:1024]
 
 
+def is_explicit_payment_receipt(incoming):
+    """Conservative routing: never infer payment from the file type alone."""
+    payload = incoming.raw_payload.get(incoming.message_type, {})
+    if not isinstance(payload, dict):
+        payload = {}
+    description = " ".join((incoming.text or "", str(payload.get("filename") or "")))
+    normalized = unicodedata.normalize("NFKD", description.casefold())
+    normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    normalized = normalized.replace("_", " ").replace("-", " ")
+    return bool(re.search(r"\b(?:comprovante|recibo|pagamento efetuado|paguei)\b", normalized))
+
+
 @shared_task(autoretry_for=(Exception,), retry_backoff=True, max_retries=3)
 def forward_inbound_media_to_notification(incoming_message_id):
     incoming = Message.objects.select_related(
@@ -455,6 +470,7 @@ def forward_inbound_media_to_notification(incoming_message_id):
         or not company.hot_lead_notifications_enabled
         or not company.hot_lead_notification_phone
         or incoming.raw_payload.get("notification_forwarded_id")
+        or not is_explicit_payment_receipt(incoming)
     ):
         return
     media_payload = incoming.raw_payload.get(incoming.message_type, {})
@@ -478,7 +494,7 @@ def process_document(document_id):
     try:
         chunks = split_text(extract_text(document))
         if not chunks: raise ValueError("Documento vazio")
-        vectors = embed_texts(chunks)
+        vectors = embed_texts(chunks, company_id=document.company_id)
         with transaction.atomic():
             document.chunks.all().delete()
             KnowledgeChunk.objects.bulk_create([KnowledgeChunk(company_id=document.company_id, knowledge_base_id=document.knowledge_base_id, document=document, position=i, content=text, embedding=vector) for i, (text, vector) in enumerate(zip(chunks, vectors, strict=True))])
@@ -504,7 +520,7 @@ def process_media_asset(asset_id):
                 asset.search_text,
             ) if part
         )[:8000]
-        asset.embedding = embed_texts([semantic_text], "RETRIEVAL_DOCUMENT")[0]
+        asset.embedding = embed_texts([semantic_text], "RETRIEVAL_DOCUMENT", company_id=asset.company_id)[0]
         asset.status = MediaAsset.Status.READY
         asset.error = ""
         asset.save(update_fields=("embedding", "status", "error", "updated_at"))
@@ -592,7 +608,7 @@ def answer_inbound_message(self, message_id):
             incoming.ai_status = Message.AIStatus.SKIPPED
             incoming.save(update_fields=["ai_status"])
             return
-        if incoming.message_type in {"image", "document"}:
+        if incoming.message_type in {"image", "document"} and is_explicit_payment_receipt(incoming):
             forward_inbound_media_to_notification.delay(incoming.pk)
         if conversation.ai_paused or not number.ai_enabled or not number.is_active or incoming.message_type not in {"text", "audio", "image", "document"}:
             incoming.ai_status = Message.AIStatus.SKIPPED
@@ -616,17 +632,23 @@ def answer_inbound_message(self, message_id):
                 received_label = "sua foto" if incoming.message_type == "image" else (
                     "seu PDF" if media_payload.get("mime_type") == "application/pdf" else "seu arquivo"
                 )
-                answer = (
-                    f"Recebi {received_label}. O pagamento ainda não está confirmado. O arquivo "
-                    "está em processamento e foi encaminhado ao setor responsável para validação."
-                )
+                if is_explicit_payment_receipt(incoming):
+                    answer = (
+                        f"Recebi {received_label} como possível comprovante. "
+                        "O pagamento ainda precisa de validação pela equipe."
+                    )
+                else:
+                    answer = (
+                        f"Recebi {received_label}. Pode me dizer o que gostaria "
+                        "que nossa equipe verificasse nele?"
+                    )
             if incoming.message_type == "audio" and not incoming.transcription:
                 try:
                     source_media_id = incoming.source_media_id or incoming.raw_payload.get("audio", {}).get("id", "")
                     audio_data, mime_type = download_whatsapp_audio(
                         source_media_id, incoming.conversation.whatsapp_number
                     )
-                    incoming.transcription = transcribe_audio(audio_data, mime_type)
+                    incoming.transcription = transcribe_audio(audio_data, mime_type, company_id=incoming.company_id)
                     incoming.text = incoming.transcription
                     incoming.source_media_id = source_media_id
                     incoming.save(update_fields=("transcription", "text", "source_media_id"))
@@ -680,6 +702,7 @@ def answer_inbound_message(self, message_id):
                 or not conversation.whatsapp_number.ai_enabled
                 or not conversation.whatsapp_number.is_active
                 or not number_billing_available(conversation.whatsapp_number)
+                or not customer_service_window(conversation)[0]
             ):
                 incoming.ai_status = Message.AIStatus.SKIPPED
                 incoming.ai_error = ""

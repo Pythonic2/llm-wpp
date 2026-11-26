@@ -89,6 +89,7 @@ Conversa:\n{transcript[:2400]}"""
         client, contents=prompt,
         config=_generation_config(min(settings.GEMINI_MAX_OUTPUT_TOKENS, 250), temperature=0.4),
         purpose="warm_follow_up",
+        company_id=conversation.company_id,
     )
     text = " ".join((response.text or "").split()).strip('"')
     if not 10 <= len(text) <= 350:

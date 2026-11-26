@@ -7,6 +7,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .models import (
+    AIUsageEvent,
     BillingCheckout, BillingCustomer, BillingEvent, BusinessUnit, BusinessUnitEvent,
     BusinessUnitReview, CatalogCategory, CatalogItem,
     CoexistenceWebhookBatch, Company, Contact, Conversation, EmbeddedSignupAttempt,
@@ -44,6 +45,13 @@ class SuperuserMutationAdmin(TenantAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return request.user.is_superuser and super().has_delete_permission(request, obj)
+
+
+@admin.register(AIUsageEvent)
+class AIUsageEventAdmin(SuperuserMutationAdmin):
+    list_display = ("company", "purpose", "model_name", "total_tokens", "estimated_cost_usd", "created_at")
+    list_filter = ("purpose", "model_name")
+    readonly_fields = ("created_at",)
 
 
 @admin.register(Company)

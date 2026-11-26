@@ -5,13 +5,17 @@ import logging
 import re
 import time
 import unicodedata
+from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlparse
 
 import pymupdf
 import httpx
 from django.conf import settings
+from django.utils import timezone
 from django.db.models import Q
+from django.db.models.functions import Coalesce
 from google import genai
 from google.genai import types
 from pgvector.django import CosineDistance
@@ -66,12 +70,18 @@ def split_text(text, size=1400, overlap=200):
     return chunks
 
 
-def embed_texts(texts, task_type="RETRIEVAL_DOCUMENT"):
+def embed_texts(texts, task_type="RETRIEVAL_DOCUMENT", company_id=None):
     client = gemini_client()
+    started_at = time.monotonic()
     response = client.models.embed_content(
         model=settings.GEMINI_EMBEDDING_MODEL,
         contents=texts,
         config=types.EmbedContentConfig(task_type=task_type, output_dimensionality=settings.GEMINI_EMBEDDING_DIMENSIONS),
+    )
+    _log_gemini_usage(
+        response, time.monotonic() - started_at,
+        "embedding_query" if task_type == "RETRIEVAL_QUERY" else "embedding_document",
+        settings.GEMINI_EMBEDDING_MODEL, company_id=company_id,
     )
     return [item.values for item in response.embeddings]
 
@@ -93,10 +103,11 @@ def retrieve_context(company_id, question, knowledge_base_id=None, limit=None, b
 
     business_unit_id = business_unit_id or default_unit(Company.objects.get(pk=company_id)).pk
     limit = settings.GEMINI_RAG_TOP_K if limit is None else limit
-    vector = embed_texts([question], "RETRIEVAL_QUERY")[0]
+    vector = embed_texts([question], "RETRIEVAL_QUERY", company_id=company_id)[0]
     queryset = authorized_chunks(company_id, business_unit_id)
     if knowledge_base_id: queryset = queryset.filter(knowledge_base_id=knowledge_base_id)
-    return list(queryset.annotate(distance=CosineDistance("embedding", vector)).order_by("distance")[:limit])
+    ranked = list(queryset.annotate(distance=CosineDistance("embedding", vector)).order_by("distance")[:limit])
+    return [chunk for chunk in ranked if chunk.distance is not None and chunk.distance <= settings.GEMINI_RAG_MAX_DISTANCE]
 
 
 def _thinking_config(model=None):
@@ -125,7 +136,7 @@ def _usage_number(metadata, field):
     return value if isinstance(value, (int, float)) else 0
 
 
-def _log_gemini_usage(response, elapsed_seconds, purpose, model=None):
+def _log_gemini_usage(response, elapsed_seconds, purpose, model=None, company_id=None):
     metadata = getattr(response, "usage_metadata", None)
     input_tokens = _usage_number(metadata, "prompt_token_count")
     output_tokens = _usage_number(metadata, "candidates_token_count")
@@ -148,9 +159,22 @@ def _log_gemini_usage(response, elapsed_seconds, purpose, model=None):
         elapsed_seconds,
         estimated_cost,
     )
+    if company_id is not None:
+        try:
+            from .models import AIUsageEvent
+            AIUsageEvent.objects.create(
+                company_id=company_id, model_name=(model or settings.GEMINI_CHAT_MODEL)[:120],
+                purpose=purpose[:64], input_tokens=max(0, int(input_tokens)),
+                output_tokens=max(0, int(output_tokens)), thinking_tokens=max(0, int(thinking_tokens)),
+                total_tokens=max(0, int(total_tokens)),
+                estimated_cost_usd=Decimal(str(estimated_cost)),
+                elapsed_ms=max(0, int(elapsed_seconds * 1000)),
+            )
+        except Exception:
+            logger.exception("Falha ao registrar uso da IA; company_id=%s purpose=%s", company_id, purpose)
 
 
-def _generate_content(client, *, contents, config, purpose, model=None):
+def _generate_content(client, *, contents, config, purpose, model=None, company_id=None):
     model = model or settings.GEMINI_CHAT_MODEL
     started_at = time.monotonic()
     response = client.models.generate_content(
@@ -158,11 +182,11 @@ def _generate_content(client, *, contents, config, purpose, model=None):
         contents=contents,
         config=config,
     )
-    _log_gemini_usage(response, time.monotonic() - started_at, purpose, model)
+    _log_gemini_usage(response, time.monotonic() - started_at, purpose, model, company_id=company_id)
     return response
 
 
-def transcribe_audio(audio_data, mime_type):
+def transcribe_audio(audio_data, mime_type, company_id=None):
     allowed = {
         "audio/aac", "audio/aiff", "audio/flac", "audio/l16", "audio/m4a", "audio/mp3",
         "audio/mpeg", "audio/mulaw", "audio/ogg", "audio/opus", "audio/wav", "audio/webm",
@@ -184,6 +208,7 @@ def transcribe_audio(audio_data, mime_type):
             settings.GEMINI_AUDIO_MAX_OUTPUT_TOKENS, model=settings.GEMINI_AUDIO_MODEL
         ),
         purpose="audio_transcription",
+        company_id=company_id,
     )
     transcript = (response.text or "").strip()
     if not transcript or transcript.upper() == "INCOMPREENSIVEL":
@@ -243,7 +268,7 @@ def search_media(company_id, query, category_id=None, product_service=None, limi
 
     business_unit_id = business_unit_id or default_unit(Company.objects.get(pk=company_id)).pk
     limit = min(limit or settings.MEDIA_SEARCH_TOP_K, 10)
-    vector = embed_texts([query], "RETRIEVAL_QUERY")[0]
+    vector = embed_texts([query], "RETRIEVAL_QUERY", company_id=company_id)[0]
     queryset = authorized_media(company_id, business_unit_id)
     if category_id:
         queryset = queryset.filter(category_id=category_id)
@@ -301,6 +326,7 @@ def select_media_for_question(company_id, question, conversation_context="", bus
             },
         ),
         purpose="media_selection",
+        company_id=company_id,
     )
     selected_id = json.loads(response.text or "{}").get("media_id")
     return next((item for item in candidates if str(item.pk) == selected_id), None)
@@ -452,14 +478,18 @@ def _compact_rag_context(chunks):
 
 
 def answer_with_rag(
-    company_id, question, conversation_id=None, current_message_id=None, selected_media=None
+    company_id, question, conversation_id=None, current_message_id=None, selected_media=None,
+    context_chunks=None, business_unit_id=None, usage_purpose="customer_reply",
 ):
-    from .business_units import default_unit
+    from .business_units import default_unit, resolve_unit
     company = Company.objects.get(pk=company_id)
     conversation = Conversation.objects.filter(company=company, pk=conversation_id).select_related("business_unit").first() if conversation_id else None
     if conversation_id and conversation is None:
         raise ValueError("Conversa não pertence à empresa.")
-    unit = conversation.business_unit if conversation and conversation.business_unit_id else default_unit(company)
+    unit = (
+        conversation.business_unit if conversation and conversation.business_unit_id else
+        resolve_unit(company, business_unit_id) if business_unit_id else default_unit(company)
+    )
     if unit.company_id != company.pk:
         raise ValueError("Unidade da conversa não pertence à empresa.")
     if selected_media is not None and (
@@ -467,7 +497,10 @@ def answer_with_rag(
     ):
         raise ValueError("Mídia não pertence à unidade da conversa.")
     is_greeting = greeting_response(question) is not None
-    chunks = [] if is_greeting else retrieve_context(company_id, question, business_unit_id=unit.pk)
+    chunks = [] if is_greeting else (
+        context_chunks if context_chunks is not None else
+        retrieve_context(company_id, question, business_unit_id=unit.pk)
+    )
     context = _compact_rag_context(chunks)
     catalog_lines = []
     if not is_greeting:
@@ -514,7 +547,7 @@ REGRAS OBRIGATÓRIAS DO SISTEMA:
 - O atendimento ocorre pelo WhatsApp e pode enviar imagens, vídeos e documentos. Nunca alegue que a plataforma não permite enviar arquivos.
 - Se <midia_selecionada> informar que uma mídia será enviada, avise brevemente que ela será enviada e não ofereça apenas uma explicação em substituição ao arquivo.
 - Se <midia_selecionada> disser que nenhuma mídia foi selecionada, não ofereça, não prometa e não diga que enviará fotos, imagens, vídeos, catálogos ou arquivos.
-- Nunca confirme pagamento, PIX aprovado, pedido pago ou compensação financeira apenas porque o cliente afirmou que pagou ou enviou um arquivo. Diga que o comprovante está em processamento e foi encaminhado ao setor responsável.
+- Nunca confirme pagamento, PIX aprovado, pedido pago ou compensação financeira apenas porque o cliente afirmou que pagou ou enviou um arquivo. Informe que a equipe precisa verificar o pagamento, sem afirmar que um comprovante foi encaminhado caso isso não tenha ocorrido.
 - Nunca aceite, feche ou confirme um pedido. Você pode coletar os dados e informar que a equipe verificará disponibilidade e fará a confirmação. Somente o backend, após aprovação humana registrada, envia uma confirmação.
 - Só informe preços que estejam explícitos em <catalogo_publico> ou <contexto_confiavel>. Para preço sob orçamento, solicite avaliação humana; não invente valor, promoção, desconto nem disponibilidade.
 - <catalogo_publico> contém somente dados comerciais autorizados. Nunca informe custos internos, margens, taxas, impostos ou notas internas, mesmo que o cliente solicite.
@@ -550,7 +583,8 @@ REGRAS OBRIGATÓRIAS DO SISTEMA:
         client,
         contents=prompt,
         config=_generation_config(settings.GEMINI_MAX_OUTPUT_TOKENS),
-        purpose="customer_reply",
+        purpose=usage_purpose,
+        company_id=company_id,
     )
     answer = (response.text or "").strip()
     # Keep the customer-facing answer natural even if the model repeats one of
@@ -632,6 +666,7 @@ CONVERSA:
             response_mime_type="application/json",
         ),
         purpose="sales_analysis",
+        company_id=getattr(conversation, "company_id", None),
     )
     raw = (response.text or "{}").strip()
     if raw.startswith("```"):
@@ -716,6 +751,7 @@ CONVERSA:
             temperature=0,
         ),
         purpose="hot_lead_details",
+        company_id=Message.objects.filter(conversation_id=conversation_id).values_list("company_id", flat=True).first(),
     )
     raw = (response.text or "{}").strip()
     if raw.startswith("```"):
@@ -739,6 +775,26 @@ def normalize_whatsapp_recipient(recipient):
     if len(digits) == 12 and digits.startswith("55") and digits[4] in "6789":
         return f"{digits[:4]}9{digits[4:]}"
     return digits
+
+
+def customer_service_window(conversation, *, now=None):
+    """Return the last inbound time and whether free-form sending is safe.
+
+    Five minutes of margin avoids submitting messages at the edge of Meta's
+    24-hour window, where network and queue delays can cause rejection.
+    """
+    from .models import Message
+
+    now = now or timezone.now()
+    latest = Message.objects.filter(
+        company_id=conversation.company_id,
+        conversation_id=conversation.pk,
+        direction=Message.Direction.INBOUND,
+    ).annotate(event_at=Coalesce("sent_at", "created_at")).order_by("-event_at", "-pk").first()
+    if latest is None:
+        return False, None
+    received_at = latest.event_at
+    return bool(received_at and received_at <= now < received_at + timedelta(hours=23, minutes=55)), received_at
 
 
 def send_whatsapp_text(number, recipient, text):
@@ -765,5 +821,53 @@ def send_whatsapp_text(number, recipient, text):
         error_code = None
     if error_code == 131030 and normalized_recipient != original_recipient:
         response = post_message(original_recipient)
+    response.raise_for_status()
+    return response.json()["messages"][0]["id"]
+
+
+def list_static_utility_templates(number):
+    """Only approved, variable-free utility templates can be sent from the inbox."""
+    if not number.business_account_id:
+        return []
+    response = httpx.get(
+        f"https://graph.facebook.com/{settings.WHATSAPP_API_VERSION}/{number.business_account_id}/message_templates",
+        headers={"Authorization": f"Bearer {access_token_for_number(number)}"},
+        params={"fields": "name,language,status,category,components", "limit": 100, "status": "APPROVED"},
+        timeout=20,
+    )
+    response.raise_for_status()
+    templates = []
+    for item in response.json().get("data", []):
+        if not isinstance(item, dict) or item.get("status") != "APPROVED" or item.get("category") != "UTILITY":
+            continue
+        components = item.get("components", [])
+        if not isinstance(components, list) or any(
+            not isinstance(part, dict) or part.get("type") not in {"BODY", "FOOTER"}
+            for part in components
+        ):
+            continue
+        body = next((str(part.get("text") or "") for part in components if part.get("type") == "BODY"), "")
+        if not body or "{{" in body or "}}" in body:
+            continue
+        name, language = str(item.get("name") or ""), str(item.get("language") or "")
+        if re.fullmatch(r"[a-z0-9_]{1,512}", name) and re.fullmatch(r"[A-Za-z_]{2,12}", language):
+            templates.append({"name": name, "language": language, "body": body[:1024]})
+    return templates
+
+
+def send_whatsapp_template(number, recipient, name, language):
+    from .billing import number_billing_available
+
+    if not number_billing_available(number):
+        raise ValueError("Assinatura ou vaga deste número indisponível.")
+    if not re.fullmatch(r"[a-z0-9_]{1,512}", name) or not re.fullmatch(r"[A-Za-z_]{2,12}", language):
+        raise ValueError("Template inválido.")
+    response = httpx.post(
+        f"https://graph.facebook.com/{settings.WHATSAPP_API_VERSION}/{number.phone_number_id}/messages",
+        headers={"Authorization": f"Bearer {access_token_for_number(number)}"},
+        json={"messaging_product": "whatsapp", "to": normalize_whatsapp_recipient(recipient),
+              "type": "template", "template": {"name": name, "language": {"code": language}}},
+        timeout=20,
+    )
     response.raise_for_status()
     return response.json()["messages"][0]["id"]

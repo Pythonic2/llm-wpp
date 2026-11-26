@@ -3,6 +3,8 @@ from unittest.mock import Mock, patch
 import pytest
 from cryptography.fernet import Fernet
 from django.urls import reverse
+from django.utils import timezone
+import httpx
 
 from saas.meta import access_token_for_number, encrypt_access_token
 from saas.models import Message, Order, OrderStatusEvent
@@ -38,6 +40,11 @@ def test_order_list_is_tenant_isolated(client, tenant_data):
 @pytest.mark.django_db
 @patch("saas.api.send_whatsapp_text", return_value="wamid.confirmed")
 def test_human_approval_is_audited_and_not_repeatable(send, client, tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.order-inbound", direction=Message.Direction.INBOUND,
+        text="Quero comprar", sent_at=timezone.now(),
+    )
     order = Order.objects.create(
         company=tenant_data["company"], conversation=tenant_data["conversation"],
         items=[{"name": "Doces", "quantity": "100"}],
@@ -51,7 +58,66 @@ def test_human_approval_is_audited_and_not_repeatable(send, client, tenant_data)
     assert order.approved_by == tenant_data["user"]
     assert OrderStatusEvent.objects.filter(order=order, new_status=Order.Status.APPROVED).exists()
     assert Message.objects.filter(conversation=order.conversation, external_id="wamid.confirmed").exists()
+    assert order.customer_notice_status == Order.CustomerNoticeStatus.SENT
     assert client.post(url).status_code == 400
+    send.assert_called_once()
+
+
+@pytest.mark.django_db
+@patch("saas.api.send_whatsapp_text")
+def test_order_approval_outside_window_keeps_decision_and_blocks_notice(send, client, tenant_data):
+    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"])
+    client.force_login(tenant_data["user"])
+    url = reverse("api-order-decision", args=[tenant_data["company"].pk, order.pk, "approve"])
+    response = client.post(url)
+    order.refresh_from_db()
+    assert response.status_code == 200
+    assert order.status == Order.Status.APPROVED
+    assert order.customer_notice_status == Order.CustomerNoticeStatus.BLOCKED
+    assert not Message.objects.filter(idempotency_key=f"order-decision:{order.pk}").exists()
+    send.assert_not_called()
+
+
+@pytest.mark.django_db
+@patch("saas.api.send_whatsapp_text")
+def test_order_notice_definitive_failure_can_be_retried_without_new_message(send, client, tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.order-retry-inbound", direction=Message.Direction.INBOUND,
+        sent_at=timezone.now(),
+    )
+    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"])
+    send.side_effect = [httpx.HTTPStatusError(
+        "Meta rejected", request=httpx.Request("POST", "https://graph.facebook.com"),
+        response=httpx.Response(400),
+    ), "wamid.order-retry"]
+    client.force_login(tenant_data["user"])
+    base = [tenant_data["company"].pk, order.pk]
+    first = client.post(reverse("api-order-decision", args=[*base, "approve"]))
+    assert first.status_code == 200
+    assert first.json()["customer_notice_status"] == Order.CustomerNoticeStatus.FAILED
+    retry = client.post(reverse("api-order-decision", args=[*base, "notify"]))
+    assert retry.status_code == 200
+    assert retry.json()["customer_notice_status"] == Order.CustomerNoticeStatus.SENT
+    assert Message.objects.filter(idempotency_key=f"order-decision:{order.pk}").count() == 1
+
+
+@pytest.mark.django_db
+@patch("saas.api.send_whatsapp_text", side_effect=httpx.TimeoutException("timeout"))
+def test_order_notice_timeout_is_unknown_and_never_retried_blindly(send, client, tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.order-timeout-inbound", direction=Message.Direction.INBOUND,
+        sent_at=timezone.now(),
+    )
+    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"])
+    client.force_login(tenant_data["user"])
+    base = [tenant_data["company"].pk, order.pk]
+    first = client.post(reverse("api-order-decision", args=[*base, "approve"]))
+    assert first.status_code == 200
+    assert first.json()["customer_notice_status"] == Order.CustomerNoticeStatus.UNKNOWN
+    retry = client.post(reverse("api-order-decision", args=[*base, "notify"]))
+    assert retry.status_code == 409
     send.assert_called_once()
 
 

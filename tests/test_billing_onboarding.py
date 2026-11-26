@@ -12,7 +12,7 @@ from django.core import signing
 from django.urls import reverse
 from django.utils import timezone
 
-from saas.billing import AsaasClient, BillingProviderError, number_billing_available, reconcile_checkout
+from saas.billing import AsaasClient, BillingProviderError, company_billing_available, number_billing_available, reconcile_checkout
 from saas.billing_email import SALT, send_verification_email
 from saas.services import send_whatsapp_text
 
@@ -75,6 +75,64 @@ def legacy_profile(user, *, asaas_customer_id=""):
         province="Bela Vista", city_name="São Paulo", state="SP",
         asaas_customer_id=asaas_customer_id,
     )
+
+
+@pytest.mark.django_db
+def test_owner_cancels_subscription_at_end_of_paid_period(client, settings):
+    settings.ASAAS_API_KEY = "sandbox-test-token"
+    settings.ASAAS_BASE_URL = "https://api-sandbox.asaas.com/v3"
+    user, company = legacy_owner()
+    company.billing_status = Company.BillingStatus.ACTIVE
+    company.save(update_fields=["billing_status"])
+    legacy_profile(user, asaas_customer_id="cus_sandbox_test")
+    checkout = BillingCheckout.objects.create(
+        user=user, company=company, kind=BillingCheckout.Kind.FIRST_COMPANY,
+        status=BillingCheckout.Status.PAID, amount=Decimal("249.90"),
+        asaas_subscription_id="sub_cancel_test", asaas_environment="sandbox",
+    )
+    calls = []
+    def provider(_self, method, path, *, json=None, params=None):
+        calls.append((method, path))
+        if method == "GET" and path == "/subscriptions/sub_cancel_test":
+            return {"customer": "cus_sandbox_test", "status": "ACTIVE", "cycle": "MONTHLY", "value": 249.90}
+        if method == "GET" and path == "/subscriptions/sub_cancel_test/payments":
+            return {"data": [{"customer": "cus_sandbox_test", "value": 249.90,
+                              "status": "CONFIRMED", "dueDate": timezone.localdate().isoformat()}], "hasMore": False}
+        if method == "DELETE" and path == "/subscriptions/sub_cancel_test":
+            return {"deleted": True}
+        raise AssertionError((method, path))
+    client.force_login(user)
+    with patch("saas.billing.AsaasClient.request", provider):
+        response = client.post(reverse("api-billing-subscription-cancel", args=[checkout.pk]))
+    assert response.status_code == 200
+    checkout.refresh_from_db()
+    company.refresh_from_db()
+    assert checkout.cancel_confirmed_at is not None
+    assert checkout.cancel_access_until > timezone.now()
+    assert checkout.status == BillingCheckout.Status.REVOKED
+    assert company_billing_available(company)
+    assert calls[-1] == ("DELETE", "/subscriptions/sub_cancel_test")
+    assert client.post(reverse("api-billing-subscription-cancel", args=[checkout.pk])).status_code == 200
+    assert calls.count(("DELETE", "/subscriptions/sub_cancel_test")) == 1
+    checkout.cancel_access_until = timezone.now() - timedelta(days=1)
+    checkout.save(update_fields=["cancel_access_until"])
+    assert not company_billing_available(company)
+
+
+@pytest.mark.django_db
+def test_other_user_cannot_cancel_or_list_subscription(client):
+    owner, company = legacy_owner()
+    checkout = BillingCheckout.objects.create(
+        user=owner, company=company, kind=BillingCheckout.Kind.FIRST_COMPANY,
+        status=BillingCheckout.Status.PAID, amount=Decimal("249.90"),
+        asaas_subscription_id="sub_private", asaas_environment="sandbox",
+    )
+    stranger = get_user_model().objects.create_user(username="other-billing-user", password="not-a-real-secret")
+    client.force_login(stranger)
+    assert client.get(reverse("api-billing-subscriptions")).json() == []
+    with patch("saas.billing.AsaasClient.request") as provider:
+        assert client.post(reverse("api-billing-subscription-cancel", args=[checkout.pk])).status_code == 403
+    provider.assert_not_called()
 
 
 def post_json(client, url, payload, **headers):

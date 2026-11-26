@@ -1,7 +1,10 @@
 from unittest.mock import patch
+from types import SimpleNamespace
 
 import pytest
+import httpx
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from saas.models import (
@@ -12,7 +15,9 @@ from saas.models import (
     MediaCategory,
     Membership,
     Message,
+    Order,
     WhatsAppNumber,
+    AIUsageEvent,
 )
 
 pytestmark = pytest.mark.django_db
@@ -118,6 +123,30 @@ def test_company_and_dashboard_are_limited_to_membership(tenant_data):
     assert api_client(tenant_data["user"]).get(company_url(tenant_data["company_b"].pk)).status_code == 404
 
 
+def test_dashboard_exposes_actionable_failures_only_for_company(tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.failed-outbound", direction=Message.Direction.OUTBOUND,
+        status=Message.Status.FAILED,
+    )
+    other_conversation = tenant_data["conversation"].__class__.objects.create(
+        company=tenant_data["company_b"], whatsapp_number=tenant_data["number_b"],
+        contact=tenant_data["contact_b"],
+    )
+    Message.objects.create(
+        company=tenant_data["company_b"], conversation=other_conversation,
+        external_id="wamid.other-failed-outbound", direction=Message.Direction.OUTBOUND,
+        status=Message.Status.FAILED,
+    )
+    response = api_client(tenant_data["user"]).get(company_url(tenant_data["company"].pk, "dashboard/"))
+    assert response.status_code == 200
+    assert response.data["failed_outbound_messages"] == 1
+    assert response.data["operational_alerts"] == [{
+        "kind": "outbound_failed", "conversation_id": tenant_data["conversation"].pk,
+        "contact_name": "Contato",
+    }]
+
+
 def test_admin_can_update_company_ai_instructions(tenant_data):
     response = api_client(tenant_data["user"]).patch(
         company_url(tenant_data["company"].pk),
@@ -129,6 +158,40 @@ def test_admin_can_update_company_ai_instructions(tenant_data):
     assert response.data["ai_instructions"].startswith("Atenda como especialista")
     tenant_data["company"].refresh_from_db()
     assert tenant_data["company"].ai_instructions == response.data["ai_instructions"]
+
+
+@patch("saas.api.answer_with_rag", return_value="Resposta de teste")
+@patch("saas.api.retrieve_context")
+def test_ai_preview_is_private_and_never_sends_whatsapp(retrieve, answer, tenant_data):
+    retrieve.return_value = [SimpleNamespace(
+        document_id=4, document=SimpleNamespace(file=SimpleNamespace(name="docs/manual.pdf")),
+        distance=0.12, content="Trecho aprovado pela empresa.",
+    )]
+    path = company_url(tenant_data["company"].pk, "ai/preview/")
+    response = api_client(tenant_data["user"]).post(path, {"question": "Qual é o prazo?"}, format="json")
+    assert response.status_code == 200
+    assert response.data["sent_to_whatsapp"] is False
+    assert response.data["sources"][0]["document_name"] == "manual.pdf"
+    assert api_client(tenant_data["other"]).post(path, {"question": "Qual é o prazo?"}, format="json").status_code == 404
+    answer.assert_called_once()
+
+
+def test_ai_usage_summary_is_tenant_scoped(tenant_data):
+    AIUsageEvent.objects.create(
+        company=tenant_data["company"], model_name="gemini-test", purpose="customer_reply",
+        input_tokens=100, output_tokens=20, total_tokens=120, estimated_cost_usd="0.00012000",
+    )
+    AIUsageEvent.objects.create(
+        company=tenant_data["company_b"], model_name="gemini-test", purpose="customer_reply",
+        input_tokens=900, output_tokens=10, total_tokens=910, estimated_cost_usd="0.00091000",
+    )
+    path = company_url(tenant_data["company"].pk, "ai/usage/")
+    response = api_client(tenant_data["user"]).get(path)
+    assert response.status_code == 200
+    assert response.data["calls"] == 1
+    assert response.data["total_tokens"] == 120
+    assert response.data["estimated_cost_usd"] == "0.00012000"
+    assert api_client(tenant_data["other"]).get(path).status_code == 404
 
 
 def test_admin_can_enable_hot_lead_notifications(tenant_data):
@@ -193,6 +256,11 @@ def test_conversation_assignment_rejects_user_from_another_company(tenant_data):
 
 @patch("saas.api.analyze_conversation.delay")
 def test_manual_message_sends_once_and_pauses_ai(analyze, tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.manual-inbound", direction=Message.Direction.INBOUND,
+        text="Tenho uma dúvida", sent_at=timezone.now(),
+    )
     client = api_client(tenant_data["user"])
     path = company_url(
         tenant_data["company"].pk,
@@ -219,7 +287,7 @@ def test_manual_message_sends_once_and_pauses_ai(analyze, tenant_data):
     assert replay.status_code == 200
     assert first.data["external_id"] == "wamid.manual"
     assert first.data["status"] == Message.Status.SENT
-    assert Message.objects.filter(conversation=tenant_data["conversation"]).count() == 1
+    assert Message.objects.filter(conversation=tenant_data["conversation"]).count() == 2
     tenant_data["conversation"].refresh_from_db()
     assert tenant_data["conversation"].ai_paused
     send.assert_called_once()
@@ -228,6 +296,11 @@ def test_manual_message_sends_once_and_pauses_ai(analyze, tenant_data):
 
 @patch("saas.api.analyze_conversation.delay")
 def test_manual_message_generates_idempotency_key_when_header_is_missing(analyze, tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.no-key-inbound", direction=Message.Direction.INBOUND,
+        text="Tenho uma dúvida", sent_at=timezone.now(),
+    )
     with patch("saas.api.conversation_ai_lock") as lock_factory, patch(
         "saas.api.send_whatsapp_text", return_value="wamid.with-server-key"
     ):
@@ -247,7 +320,12 @@ def test_manual_message_generates_idempotency_key_when_header_is_missing(analyze
     analyze.assert_called_once_with(tenant_data["conversation"].pk)
 
 
-def test_manual_message_failure_is_persisted(tenant_data):
+def test_manual_message_unknown_result_is_persisted_without_unsafe_retry(tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.failed-inbound", direction=Message.Direction.INBOUND,
+        text="Tenho uma dúvida", sent_at=timezone.now(),
+    )
     with patch("saas.api.conversation_ai_lock") as lock_factory, patch(
         "saas.api.send_whatsapp_text", side_effect=RuntimeError("offline")
     ):
@@ -263,7 +341,31 @@ def test_manual_message_failure_is_persisted(tenant_data):
         )
     assert response.status_code == 502
     message = Message.objects.get(idempotency_key="message-failed")
-    assert message.status == Message.Status.FAILED
+    assert message.status == Message.Status.PENDING
+    assert "incerto" in response.data["detail"].lower()
+
+
+def test_manual_message_definitive_rejection_is_failed(tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.rejected-inbound", direction=Message.Direction.INBOUND,
+        sent_at=timezone.now(),
+    )
+    request = httpx.Request("POST", "https://graph.facebook.com/test/messages")
+    rejection = httpx.HTTPStatusError(
+        "rejected", request=request,
+        response=httpx.Response(400, request=request),
+    )
+    with patch("saas.api.conversation_ai_lock") as lock_factory, patch(
+        "saas.api.send_whatsapp_text", side_effect=rejection,
+    ):
+        lock_factory.return_value.acquire.return_value = True
+        response = api_client(tenant_data["user"]).post(
+            company_url(tenant_data["company"].pk, f"conversations/{tenant_data['conversation'].pk}/messages/"),
+            {"text": "Mensagem rejeitada"}, format="json", HTTP_IDEMPOTENCY_KEY="message-rejected",
+        )
+    assert response.status_code == 502
+    assert Message.objects.get(idempotency_key="message-rejected").status == Message.Status.FAILED
 
 
 def test_manual_message_does_not_race_with_ai_lock(tenant_data):
@@ -283,6 +385,68 @@ def test_manual_message_does_not_race_with_ai_lock(tenant_data):
     assert not Message.objects.filter(idempotency_key="message-during-ai").exists()
     tenant_data["conversation"].refresh_from_db()
     assert not tenant_data["conversation"].ai_paused
+
+
+def test_manual_message_outside_window_is_blocked(tenant_data):
+    client = api_client(tenant_data["user"])
+    path = company_url(
+        tenant_data["company"].pk,
+        f"conversations/{tenant_data['conversation'].pk}/messages/",
+    )
+    with patch("saas.api.conversation_ai_lock") as lock_factory, patch("saas.api.send_whatsapp_text") as send:
+        lock_factory.return_value.acquire.return_value = True
+        response = client.post(path, {"text": "Mensagem fora da janela"}, format="json", HTTP_IDEMPOTENCY_KEY="outside-window")
+    assert response.status_code == 409
+    assert "janela" in response.data["detail"].lower()
+    assert not Message.objects.filter(idempotency_key="outside-window").exists()
+    send.assert_not_called()
+
+
+@patch("saas.api.analyze_conversation.delay")
+def test_manual_message_attempt_lookup_and_key_payload_are_tenant_scoped(analyze, tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.lookup-inbound", direction=Message.Direction.INBOUND,
+        sent_at=timezone.now(),
+    )
+    client = api_client(tenant_data["user"])
+    base = company_url(tenant_data["company"].pk, f"conversations/{tenant_data['conversation'].pk}/messages/")
+    with patch("saas.api.conversation_ai_lock") as lock_factory, patch("saas.api.send_whatsapp_text", return_value="wamid.lookup") as send:
+        lock_factory.return_value.acquire.return_value = True
+        first = client.post(base, {"text": "Texto original"}, format="json", HTTP_IDEMPOTENCY_KEY="lookup-key")
+        changed = client.post(base, {"text": "Texto alterado"}, format="json", HTTP_IDEMPOTENCY_KEY="lookup-key")
+    assert first.status_code == 201
+    assert changed.status_code == 400
+    lookup = client.get(base + "attempt/?key=lookup-key")
+    assert lookup.status_code == 200
+    assert lookup.data["external_id"] == "wamid.lookup"
+    other = api_client(tenant_data["other"]).get(base + "attempt/?key=lookup-key")
+    assert other.status_code == 404
+    send.assert_called_once()
+
+
+@patch("saas.api.send_whatsapp_template", return_value="wamid.template")
+@patch("saas.api.list_static_utility_templates")
+def test_approved_template_can_open_outside_customer_window_only_with_consent(
+    templates, send, tenant_data,
+):
+    templates.return_value = [{"name": "retorno_pedido", "language": "pt_BR", "body": "Temos uma atualização do pedido."}]
+    client = api_client(tenant_data["user"])
+    path = company_url(tenant_data["company"].pk, f"conversations/{tenant_data['conversation'].pk}/templates/")
+    payload = {"name": "retorno_pedido", "language": "pt_BR"}
+    assert client.post(path, payload, format="json", HTTP_IDEMPOTENCY_KEY="template-1").status_code == 400
+    contact = tenant_data["contact"]
+    contact.follow_up_consent_at = timezone.now()
+    contact.follow_up_consent_source = "Cliente autorizou retorno por WhatsApp"
+    contact.save(update_fields=("follow_up_consent_at", "follow_up_consent_source"))
+    first = client.post(path, payload, format="json", HTTP_IDEMPOTENCY_KEY="template-1")
+    second = client.post(path, payload, format="json", HTTP_IDEMPOTENCY_KEY="template-1")
+    assert first.status_code == 201
+    assert second.status_code == 200
+    assert first.data["external_id"] == "wamid.template"
+    assert Message.objects.filter(idempotency_key="template-1").count() == 1
+    assert api_client(tenant_data["other"]).get(path).status_code == 404
+    send.assert_called_once()
 
 
 def test_contact_search_is_scoped_to_company(tenant_data):
@@ -420,6 +584,18 @@ def test_auth_login_and_session_endpoints(client):
     assert client.get("/api/v1/auth/me/").status_code == 200
     assert client.post("/api/v1/auth/refresh/").status_code == 200
     assert client.post("/api/v1/auth/logout/").status_code == 204
+
+
+def test_order_detail_is_tenant_scoped_and_exposes_contact_for_sale(tenant_data):
+    order = Order.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        status=Order.Status.APPROVED,
+    )
+    path = company_url(tenant_data["company"].pk, f"orders/{order.pk}/")
+    own = api_client(tenant_data["user"]).get(path)
+    assert own.status_code == 200
+    assert own.data["contact_id"] == tenant_data["contact"].pk
+    assert api_client(tenant_data["other"]).get(path).status_code in {403, 404}
 
 
 def test_session_login_requires_csrf_and_accepts_email(db):

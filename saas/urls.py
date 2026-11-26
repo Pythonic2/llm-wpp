@@ -1,6 +1,8 @@
 from django.urls import path
 from .api import (
     CompanyDetailView,
+    AIPreviewView,
+    AIUsageSummaryView,
     CompanyListView,
     ContactConversationsView,
     ContactDetailView,
@@ -10,6 +12,8 @@ from .api import (
     ConversationDetailView,
     ConversationListView,
     ConversationMessagesView,
+    MessageAttemptView,
+    ConversationTemplatesView,
     CsrfCookieView,
     DashboardView,
     FollowUpListView,
@@ -36,6 +40,7 @@ from .api import (
     EmbeddedSignupCompleteView,
     WhatsAppDisconnectView,
     OrderListView,
+    OrderDetailView,
     OrderDecisionView,
 )
 from .webhooks import whatsapp_webhook
@@ -45,6 +50,7 @@ from .billing_api import (
     PublicSignupView, PublicCheckoutStatusView, ExtraCompanyCheckoutView,
     ExtraNumberCheckoutView, BillingQuotaView, BillingProfileStatusView, asaas_webhook,
     PublicVerifyEmailView, PublicResendEmailView, PublicPricesView,
+    SubscriptionListView, SubscriptionCancelView,
 )
 from .commercial_api import (
     CatalogCategoryListView, CatalogCategoryDetailView, CatalogItemListView,
@@ -64,6 +70,8 @@ urlpatterns = [
     path("v1/public/checkouts/<uuid:token>/", PublicCheckoutStatusView.as_view(), name="api-public-checkout-status"),
     path("v1/billing/extra-company/", ExtraCompanyCheckoutView.as_view(), name="api-billing-extra-company"),
     path("v1/billing/profile/status/", BillingProfileStatusView.as_view(), name="api-billing-profile-status"),
+    path("v1/billing/subscriptions/", SubscriptionListView.as_view(), name="api-billing-subscriptions"),
+    path("v1/billing/subscriptions/<uuid:checkout_id>/cancel/", SubscriptionCancelView.as_view(), name="api-billing-subscription-cancel"),
     path("v1/companies/<uuid:company_id>/billing/extra-number/", ExtraNumberCheckoutView.as_view(), name="api-billing-extra-number"),
     path("v1/companies/<uuid:company_id>/billing/quota/", BillingQuotaView.as_view(), name="api-billing-quota"),
     path("v1/companies/<uuid:company_id>/units/", UnitListView.as_view(), name="api-units"),
@@ -93,6 +101,8 @@ urlpatterns = [
     path("v1/team/staff/", StaffCreateView.as_view(), name="api-team-staff"),
     path("v1/companies/", CompanyListView.as_view(), name="api-companies"),
     path("v1/companies/<uuid:company_id>/", CompanyDetailView.as_view(), name="api-company"),
+    path("v1/companies/<uuid:company_id>/ai/preview/", AIPreviewView.as_view(), name="api-ai-preview"),
+    path("v1/companies/<uuid:company_id>/ai/usage/", AIUsageSummaryView.as_view(), name="api-ai-usage"),
     path(
         "v1/companies/<uuid:company_id>/members/",
         MembershipListCreateView.as_view(),
@@ -127,6 +137,7 @@ urlpatterns = [
     path("v1/companies/<uuid:company_id>/whatsapp/embedded-signup/complete/", EmbeddedSignupCompleteView.as_view()),
     path("v1/companies/<uuid:company_id>/whatsapp-numbers/<int:object_id>/disconnect/", WhatsAppDisconnectView.as_view()),
     path("v1/companies/<uuid:company_id>/orders/", OrderListView.as_view(), name="api-orders"),
+    path("v1/companies/<uuid:company_id>/orders/<uuid:order_id>/", OrderDetailView.as_view(), name="api-order-detail"),
     path("v1/companies/<uuid:company_id>/orders/<uuid:order_id>/<str:action>/", OrderDecisionView.as_view(), name="api-order-decision"),
     path("v1/companies/<uuid:company_id>/contacts/", ContactListView.as_view(), name="api-contacts"),
     path(
@@ -158,6 +169,15 @@ urlpatterns = [
         "v1/companies/<uuid:company_id>/conversations/<int:conversation_id>/messages/",
         ConversationMessagesView.as_view(),
         name="api-conversation-messages",
+    ),
+    path(
+        "v1/companies/<uuid:company_id>/conversations/<int:conversation_id>/messages/attempt/",
+        MessageAttemptView.as_view(),
+        name="api-message-attempt",
+    ),
+    path(
+        "v1/companies/<uuid:company_id>/conversations/<int:conversation_id>/templates/",
+        ConversationTemplatesView.as_view(), name="api-conversation-templates",
     ),
     path(
         "v1/companies/<uuid:company_id>/conversations/<int:conversation_id>/<str:action>/",

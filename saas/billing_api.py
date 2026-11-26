@@ -24,7 +24,7 @@ from rest_framework.views import APIView
 from .billing import (
     AsaasClient, BillingProviderError,
     accessible_companies, asaas_environment, checkout_link, company_billing_available, number_capacity,
-    process_asaas_event, provision_checkout,
+    process_asaas_event, provision_checkout, cancel_subscription_at_period_end,
 )
 from .billing_email import confirm_email, queue_verification_email
 from .business_units import plan_for, unit_capacity
@@ -535,6 +535,51 @@ class BillingQuotaView(APIView):
             "first_company_price": str(plan.first_company_monthly_price), "extra_company_price": str(plan.extra_company_monthly_price),
             "extra_number_price": str(plan.additional_whatsapp_monthly_price),
             "can_purchase": bool(request.user.is_superuser or membership and membership.role == Membership.Role.OWNER),
+        })
+
+
+class SubscriptionListView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request):
+        owned = Membership.objects.filter(user=request.user, role=Membership.Role.OWNER).values("company_id")
+        checkouts = BillingCheckout.objects.filter(
+            company_id__in=owned,
+            kind__in=[BillingCheckout.Kind.FIRST_COMPANY, BillingCheckout.Kind.EXTRA_COMPANY,
+                     BillingCheckout.Kind.EXTRA_NUMBER],
+            status__in=[BillingCheckout.Status.PAID, BillingCheckout.Status.REVOKED],
+        ).select_related("company").order_by("-created_at")
+        return Response([{
+            "id": str(item.pk), "company_id": str(item.company_id), "company_name": item.company.name,
+            "kind": item.kind, "status": item.status, "amount": str(item.amount),
+            "cancel_requested_at": item.cancel_requested_at,
+            "cancel_confirmed_at": item.cancel_confirmed_at,
+            "access_until": item.cancel_access_until,
+            "cancel_error": item.cancel_error,
+            "can_cancel": (item.user_id == request.user.pk and item.status == BillingCheckout.Status.PAID and
+                           not item.cancel_requested_at and bool(item.asaas_subscription_id)),
+        } for item in checkouts])
+
+
+class SubscriptionCancelView(APIView):
+    permission_classes = (IsAuthenticated,)
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = "billing_purchase"
+
+    def post(self, request, checkout_id):
+        checkout = BillingCheckout.objects.select_related("company").filter(pk=checkout_id).first()
+        if (checkout is None or checkout.user_id != request.user.pk or
+                not Membership.objects.filter(company=checkout.company, user=request.user,
+                                              role=Membership.Role.OWNER).exists()):
+            raise PermissionDenied("Assinatura não encontrada para este proprietário.")
+        try:
+            cancelled = cancel_subscription_at_period_end(checkout)
+        except BillingProviderError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        return Response({
+            "id": str(cancelled.pk), "status": cancelled.status,
+            "access_until": cancelled.cancel_access_until,
+            "cancel_confirmed_at": cancelled.cancel_confirmed_at,
         })
 
 

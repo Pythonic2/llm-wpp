@@ -275,6 +275,14 @@ class Order(models.Model):
         REJECTED = "rejected", "Rejeitado"
         CANCELLED = "cancelled", "Cancelado"
 
+    class CustomerNoticeStatus(models.TextChoices):
+        NOT_SENT = "not_sent", "Não enviado"
+        SENDING = "sending", "Enviando"
+        SENT = "sent", "Enviado"
+        FAILED = "failed", "Falhou"
+        BLOCKED = "blocked", "Janela fechada"
+        UNKNOWN = "unknown", "Resultado incerto"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="orders")
     business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.PROTECT, related_name="orders")
@@ -293,6 +301,11 @@ class Order(models.Model):
         related_name="approved_orders",
     )
     decided_at = models.DateTimeField(null=True, blank=True)
+    customer_notice_status = models.CharField(
+        max_length=12, choices=CustomerNoticeStatus.choices, default=CustomerNoticeStatus.NOT_SENT,
+    )
+    customer_notice_error = models.CharField(max_length=200, blank=True)
+    customer_notice_sent_at = models.DateTimeField(null=True, blank=True)
     notification_message_id = models.CharField(max_length=128, blank=True)
     notification_fingerprint = models.CharField(max_length=64, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -830,6 +843,10 @@ class BillingCheckout(models.Model):
     checkout_url = models.URLField(max_length=500, blank=True)
     checkout_started_at = models.DateTimeField(null=True, blank=True)
     paid_at = models.DateTimeField(null=True, blank=True)
+    cancel_requested_at = models.DateTimeField(null=True, blank=True)
+    cancel_confirmed_at = models.DateTimeField(null=True, blank=True)
+    cancel_access_until = models.DateTimeField(null=True, blank=True)
+    cancel_error = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -843,5 +860,21 @@ class BillingEvent(models.Model):
     event_type = models.CharField(max_length=80)
     checkout = models.ForeignKey(BillingCheckout, on_delete=models.PROTECT, null=True, blank=True)
     received_at = models.DateTimeField(auto_now_add=True)
+
+
+class AIUsageEvent(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="ai_usage_events")
+    model_name = models.CharField(max_length=120)
+    purpose = models.CharField(max_length=64)
+    input_tokens = models.PositiveIntegerField(default=0)
+    output_tokens = models.PositiveIntegerField(default=0)
+    thinking_tokens = models.PositiveIntegerField(default=0)
+    total_tokens = models.PositiveIntegerField(default=0)
+    estimated_cost_usd = models.DecimalField(max_digits=14, decimal_places=8, default=0)
+    elapsed_ms = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["company", "created_at"], name="ai_usage_company_date")]
 
 

@@ -12,7 +12,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Q
+from django.db.models import Count, Q, Sum
 from django.db.models.functions import Coalesce
 from django.http import FileResponse
 from django.utils import timezone
@@ -45,6 +45,7 @@ from .api_serializers import (
 )
 from .models import (
     Company,
+    AIUsageEvent,
     BusinessUnitEvent,
     Contact,
     Conversation,
@@ -61,7 +62,11 @@ from .models import (
     WhatsAppNumber,
     WhatsAppBusinessAccount,
 )
-from .services import conversation_ai_lock, download_whatsapp_attachment, send_whatsapp_text
+from .services import (
+    answer_with_rag, customer_service_window, conversation_ai_lock,
+    download_whatsapp_attachment, list_static_utility_templates, retrieve_context,
+    send_whatsapp_template, send_whatsapp_text,
+)
 from .tasks import analyze_conversation, process_document, process_media_asset, store_inbound_attachment
 from .meta import (
     MetaConfigurationError, encrypt_access_token, exchange_embedded_signup_code,
@@ -228,7 +233,10 @@ class CompanyDetailView(APIView):
             data["desired_margin_percent"] = company.desired_margin_percent
         data["role"] = membership.role if membership else "owner"
         data["integrations"] = {
-            "whatsapp_configured": bool(settings.WHATSAPP_ACCESS_TOKEN and settings.WHATSAPP_APP_SECRET),
+            "whatsapp_configured": WhatsAppNumber.objects.filter(
+                company=company, is_active=True,
+                connection_state="connected",
+            ).exists(),
             "gemini_configured": bool(settings.GEMINI_API_KEY),
             "webhook_path": "/api/webhooks/whatsapp/",
         }
@@ -248,6 +256,62 @@ class CompanyDetailView(APIView):
         data["desired_margin_percent"] = company.desired_margin_percent
         return Response(data)
 
+
+class AIPreviewView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request, company_id):
+        company, _ = _company_for_request(request, company_id, "admin")
+        question = request.data.get("question")
+        if not isinstance(question, str) or not 3 <= len(question.strip()) <= 1000:
+            raise ValidationError({"question": "Informe uma pergunta entre 3 e 1000 caracteres."})
+        unit = resolve_unit(company, request.data.get("business_unit_id"))
+        chunks = retrieve_context(company.pk, question.strip(), business_unit_id=unit.pk)
+        answer = answer_with_rag(
+            company.pk, question.strip(), context_chunks=chunks, business_unit_id=unit.pk,
+            usage_purpose="ai_preview",
+        )
+        return Response({
+            "answer": answer,
+            "sources": [
+                {"document_id": chunk.document_id,
+                 "document_name": Path(chunk.document.file.name).name,
+                 "distance": round(float(chunk.distance), 4),
+                 "excerpt": chunk.content[:200]}
+                for chunk in chunks
+            ],
+            "insufficient_context": not bool(chunks),
+            "sent_to_whatsapp": False,
+        })
+
+
+class AIUsageSummaryView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request, company_id):
+        company, _ = _company_for_request(request, company_id, "admin")
+        days = request.query_params.get("days", "30")
+        if days not in {"7", "30", "90"}:
+            raise ValidationError({"days": "Escolha 7, 30 ou 90 dias."})
+        queryset = AIUsageEvent.objects.filter(
+            company=company, created_at__gte=timezone.now() - timedelta(days=int(days)),
+        )
+        summary = queryset.aggregate(
+            calls=Count("pk"), input_tokens=Sum("input_tokens"),
+            output_tokens=Sum("output_tokens"), total_tokens=Sum("total_tokens"),
+            estimated_cost_usd=Sum("estimated_cost_usd"),
+        )
+        return Response({
+            "days": int(days), "calls": summary["calls"],
+            "input_tokens": summary["input_tokens"] or 0,
+            "output_tokens": summary["output_tokens"] or 0,
+            "total_tokens": summary["total_tokens"] or 0,
+            "estimated_cost_usd": f"{summary['estimated_cost_usd'] or 0:.8f}",
+            "by_purpose": list(queryset.values("purpose").annotate(
+                calls=Count("pk"), total_tokens=Sum("total_tokens"),
+                estimated_cost_usd=Sum("estimated_cost_usd"),
+            ).order_by("purpose")),
+        })
 
 class MembershipListCreateView(APIView):
     permission_classes = (IsAuthenticated,)
@@ -372,6 +436,21 @@ class DashboardView(APIView):
             attempts_today = attempts_today.filter(conversation__business_unit=unit)
         sent_today = attempts_today.filter(status=FollowUpAttempt.Status.SENT)
         recent_attempts = attempts_today.select_related("conversation__contact", "outbound_message").order_by("-created_at", "-pk")[:20]
+        failed_messages = messages.filter(
+            direction=Message.Direction.OUTBOUND, status=Message.Status.FAILED,
+        ).select_related("conversation__contact").order_by("-created_at")
+        failed_ai = messages.filter(
+            direction=Message.Direction.INBOUND, ai_status=Message.AIStatus.FAILED,
+        ).select_related("conversation__contact").order_by("-created_at")
+        attention_orders = Order.objects.filter(company=company).filter(
+            Q(status=Order.Status.PENDING) |
+            Q(customer_notice_status__in=[
+                Order.CustomerNoticeStatus.BLOCKED, Order.CustomerNoticeStatus.FAILED,
+                Order.CustomerNoticeStatus.UNKNOWN,
+            ])
+        )
+        if unit_id:
+            attention_orders = attention_orders.filter(business_unit=unit)
         return Response(
             {
                 "total_conversations": conversations.count(),
@@ -389,6 +468,18 @@ class DashboardView(APIView):
                     status__in=(KnowledgeDocument.Status.PENDING, KnowledgeDocument.Status.PROCESSING)
                 ).count(),
                 "documents_failed": docs.filter(status=KnowledgeDocument.Status.FAILED).count(),
+                "failed_outbound_messages": failed_messages.count(),
+                "failed_ai_messages": failed_ai.count(),
+                "orders_needing_attention": attention_orders.count(),
+                "operational_alerts": [
+                    {"kind": "outbound_failed", "conversation_id": item.conversation_id,
+                     "contact_name": item.conversation.contact.name or item.conversation.contact.phone or "Contato"}
+                    for item in failed_messages[:5]
+                ] + [
+                    {"kind": "ai_failed", "conversation_id": item.conversation_id,
+                     "contact_name": item.conversation.contact.name or item.conversation.contact.phone or "Contato"}
+                    for item in failed_ai[:5]
+                ],
                 "hot_leads": conversations.filter(
                     lead_temperature=Conversation.LeadTemperature.HOT,
                     opportunity_status=Conversation.OpportunityStatus.OPEN,
@@ -712,11 +803,115 @@ class OrderListView(APIView):
         return paginator.get_paginated_response(OrderSerializer(page, many=True).data)
 
 
+class OrderDetailView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request, company_id, order_id):
+        company, _ = _company_for_request(request, company_id)
+        order = generics.get_object_or_404(
+            Order.objects.select_related("conversation__contact"), company=company, pk=order_id,
+        )
+        return Response(OrderSerializer(order).data)
+
+
+def _definitive_whatsapp_failure(exc):
+    """Only a client-side rejection proves that Meta did not accept the send."""
+    return isinstance(exc, ValueError) or (
+        isinstance(exc, httpx.HTTPStatusError)
+        and 400 <= exc.response.status_code < 500
+    )
+
+
+def _send_order_decision_notice(order):
+    """A persisted attempt makes ambiguous Meta outcomes visible, never auto-retried."""
+    with transaction.atomic():
+        order = Order.objects.select_for_update().select_related(
+            "conversation__contact", "conversation__whatsapp_number",
+        ).get(pk=order.pk)
+        if order.customer_notice_status == Order.CustomerNoticeStatus.SENT:
+            return order
+        if order.customer_notice_status in {
+            Order.CustomerNoticeStatus.SENDING, Order.CustomerNoticeStatus.UNKNOWN,
+        }:
+            return order
+        window_open, _ = customer_service_window(order.conversation)
+        if not window_open:
+            order.customer_notice_status = Order.CustomerNoticeStatus.BLOCKED
+            order.customer_notice_error = "Janela de 24 horas encerrada; aguarde resposta ou use template aprovado."
+            order.save(update_fields=("customer_notice_status", "customer_notice_error", "updated_at"))
+            return order
+        text = (
+            f"Seu pedido {order.pk} foi aprovado e está confirmado pela nossa equipe."
+            if order.status == Order.Status.APPROVED else
+            f"Nossa equipe não conseguiu aprovar o pedido {order.pk}. Se desejar, podemos verificar outras opções."
+        )
+        outgoing, _ = Message.objects.get_or_create(
+            idempotency_key=f"order-decision:{order.pk}",
+            defaults={
+                "company": order.company, "conversation": order.conversation,
+                "external_id": f"order-pending:{order.pk}",
+                "direction": Message.Direction.OUTBOUND,
+                "message_type": "text", "text": text, "status": Message.Status.PENDING,
+            },
+        )
+        if outgoing.status in {Message.Status.SENT, Message.Status.DELIVERED, Message.Status.READ}:
+            order.customer_notice_status = Order.CustomerNoticeStatus.SENT
+            order.customer_notice_error = ""
+            order.customer_notice_sent_at = outgoing.sent_at
+            order.save(update_fields=("customer_notice_status", "customer_notice_error", "customer_notice_sent_at", "updated_at"))
+            return order
+        outgoing.status = Message.Status.PENDING
+        outgoing.save(update_fields=("status",))
+        order.customer_notice_status = Order.CustomerNoticeStatus.SENDING
+        order.customer_notice_error = ""
+        order.save(update_fields=("customer_notice_status", "customer_notice_error", "updated_at"))
+    try:
+        external_id = send_whatsapp_text(
+            order.conversation.whatsapp_number, order.conversation.contact.wa_id, text,
+        )
+    except Exception as exc:
+        logger.exception("Falha ao avisar decisão do pedido; order_id=%s", order.pk)
+        definitive = _definitive_whatsapp_failure(exc)
+        notice_status = (
+            Order.CustomerNoticeStatus.FAILED if definitive else Order.CustomerNoticeStatus.UNKNOWN
+        )
+        Order.objects.filter(pk=order.pk).update(
+            customer_notice_status=notice_status,
+            customer_notice_error=("Envio rejeitado pela integração WhatsApp." if definitive else
+                                   "Resultado incerto. Verifique a conversa antes de tentar novamente."),
+        )
+        if definitive:
+            Message.objects.filter(pk=outgoing.pk).update(status=Message.Status.FAILED)
+        return Order.objects.get(pk=order.pk)
+    sent_at = timezone.now()
+    Message.objects.filter(pk=outgoing.pk).update(
+        external_id=external_id, status=Message.Status.SENT, sent_at=sent_at,
+    )
+    Order.objects.filter(pk=order.pk).update(
+        customer_notice_status=Order.CustomerNoticeStatus.SENT,
+        customer_notice_error="", customer_notice_sent_at=sent_at,
+    )
+    Conversation.objects.filter(pk=order.conversation_id).update(last_message_at=sent_at)
+    return Order.objects.get(pk=order.pk)
+
+
 class OrderDecisionView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def post(self, request, company_id, order_id, action):
         company, _ = _company_for_request(request, company_id, "admin")
+        if action == "notify":
+            order = generics.get_object_or_404(Order, company=company, pk=order_id)
+            if order.status not in {Order.Status.APPROVED, Order.Status.REJECTED}:
+                raise ValidationError({"detail": "Decida o pedido antes de avisar o cliente."})
+            if order.customer_notice_status in {
+                Order.CustomerNoticeStatus.UNKNOWN, Order.CustomerNoticeStatus.SENDING,
+            }:
+                return Response(
+                    {"detail": "Resultado incerto. Verifique a conversa antes de reenviar."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response(OrderSerializer(_send_order_decision_notice(order)).data)
         target = {"approve": Order.Status.APPROVED, "reject": Order.Status.REJECTED}.get(action)
         if target is None:
             raise NotFound("Ação não encontrada.")
@@ -732,28 +927,13 @@ class OrderDecisionView(APIView):
             order.status = target
             order.approved_by = request.user
             order.decided_at = timezone.now()
-            order.save(update_fields=("status", "approved_by", "decided_at", "updated_at"))
+            order.customer_notice_status = Order.CustomerNoticeStatus.NOT_SENT
+            order.save(update_fields=("status", "approved_by", "decided_at", "customer_notice_status", "updated_at"))
             OrderStatusEvent.objects.create(
                 order=order, company=company, actor=request.user,
                 previous_status=previous, new_status=target,
             )
-        message_text = (
-            f"Seu pedido {order.pk} foi aprovado e está confirmado pela nossa equipe."
-            if target == Order.Status.APPROVED else
-            f"Nossa equipe não conseguiu aprovar o pedido {order.pk}. Se desejar, podemos verificar outras opções."
-        )
-        try:
-            external_id = send_whatsapp_text(
-                order.conversation.whatsapp_number, order.conversation.contact.wa_id, message_text
-            )
-            Message.objects.create(
-                company=company, conversation=order.conversation, external_id=external_id,
-                direction=Message.Direction.OUTBOUND, message_type="text", text=message_text,
-                status=Message.Status.SENT,
-            )
-        except Exception:
-            logger.exception("Pedido decidido, mas notificação ao cliente falhou; order_id=%s", order.pk)
-        return Response(OrderSerializer(order).data)
+        return Response(OrderSerializer(_send_order_decision_notice(order)).data)
 
 
 class ContactListView(CompanyModelListCreateView):
@@ -915,6 +1095,18 @@ class ConversationMessagesView(APIView):
                     raise ValidationError({"detail": "Reabra a conversa antes de enviar mensagens."})
                 if not conversation.whatsapp_number.is_active:
                     raise ValidationError({"detail": "O número do WhatsApp está inativo."})
+                existing = Message.objects.filter(idempotency_key=key).first()
+                if existing:
+                    if (existing.company_id != conversation.company_id or
+                            existing.conversation_id != conversation.pk or existing.text != text.strip()):
+                        raise ValidationError({"Idempotency-Key": "A chave já foi usada com outros dados."})
+                    return Response(MessageSerializer(existing).data, status=status.HTTP_200_OK)
+                window_open, _ = customer_service_window(conversation)
+                if not window_open:
+                    return Response(
+                        {"detail": "A janela de 24 horas do WhatsApp está fechada. Aguarde uma mensagem do cliente ou use um template aprovado."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
                 try:
                     outgoing, created = Message.objects.get_or_create(
                         idempotency_key=key,
@@ -932,8 +1124,9 @@ class ConversationMessagesView(APIView):
                     outgoing = generics.get_object_or_404(Message, idempotency_key=key)
                     created = False
                 if not created:
-                    if outgoing.company_id != conversation.company_id or outgoing.conversation_id != conversation.pk:
-                        raise ValidationError({"Idempotency-Key": "A chave já foi usada em outra conversa."})
+                    if (outgoing.company_id != conversation.company_id or
+                            outgoing.conversation_id != conversation.pk or outgoing.text != text.strip()):
+                        raise ValidationError({"Idempotency-Key": "A chave já foi usada com outros dados."})
                     return Response(MessageSerializer(outgoing).data, status=status.HTTP_200_OK)
                 conversation.ai_paused = True
                 conversation.ai_paused_at = timezone.now()
@@ -943,12 +1136,16 @@ class ConversationMessagesView(APIView):
                 external_id = send_whatsapp_text(
                     conversation.whatsapp_number, conversation.contact.wa_id, outgoing.text
                 )
-            except Exception:
+            except Exception as exc:
                 logger.exception("Falha ao enviar mensagem manual; message_id=%s", outgoing.pk)
-                outgoing.status = Message.Status.FAILED
-                outgoing.save(update_fields=("status",))
+                definitive = _definitive_whatsapp_failure(exc)
+                if definitive:
+                    outgoing.status = Message.Status.FAILED
+                    outgoing.save(update_fields=("status",))
                 return Response(
-                    {"detail": "Não foi possível enviar a mensagem pela integração WhatsApp.", "message": MessageSerializer(outgoing).data},
+                    {"detail": ("Envio rejeitado pela integração WhatsApp." if definitive else
+                                "Resultado do envio incerto. Consulte a tentativa antes de enviar novamente."),
+                     "message": MessageSerializer(outgoing).data},
                     status=status.HTTP_502_BAD_GATEWAY,
                 )
             outgoing.external_id = external_id
@@ -964,6 +1161,105 @@ class ConversationMessagesView(APIView):
                 lock.release()
             except LockError:
                 logger.warning("O lock do atendimento expirou antes da liberação; conversation_id=%s", conversation.pk)
+
+
+class MessageAttemptView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request, company_id, conversation_id):
+        company, _ = _company_for_request(request, company_id)
+        key = str(request.query_params.get("key") or "").strip()
+        if not key or len(key) > 128:
+            raise ValidationError({"key": "Informe a chave da tentativa."})
+        message = generics.get_object_or_404(
+            Message, company=company, conversation_id=conversation_id,
+            idempotency_key=key, direction=Message.Direction.OUTBOUND,
+        )
+        return Response(MessageSerializer(message).data)
+
+
+class ConversationTemplatesView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    def _conversation(self, request, company_id, conversation_id):
+        company, _ = _company_for_request(request, company_id)
+        return generics.get_object_or_404(
+            Conversation.objects.select_related("contact", "whatsapp_number"),
+            company=company, pk=conversation_id,
+        )
+
+    def get(self, request, company_id, conversation_id):
+        conversation = self._conversation(request, company_id, conversation_id)
+        try:
+            templates = list_static_utility_templates(conversation.whatsapp_number)
+        except (httpx.HTTPError, ValueError):
+            return Response({"detail": "Não foi possível consultar os templates na Meta."}, status=503)
+        return Response({
+            "templates": templates,
+            "consent_registered": bool(conversation.contact.follow_up_consent_at and
+                                       not conversation.contact.follow_up_opted_out_at),
+        })
+
+    def post(self, request, company_id, conversation_id):
+        conversation = self._conversation(request, company_id, conversation_id)
+        key = str(request.headers.get("Idempotency-Key") or "").strip()
+        if not key or len(key) > 128:
+            raise ValidationError({"Idempotency-Key": "Informe uma chave única de até 128 caracteres."})
+        name, language = str(request.data.get("name") or ""), str(request.data.get("language") or "")
+        payload = {"template_name": name, "template_language": language}
+        existing = Message.objects.filter(idempotency_key=key).first()
+        if existing:
+            if (existing.company_id != conversation.company_id or
+                    existing.conversation_id != conversation.pk or
+                    any(existing.raw_payload.get(field) != value for field, value in payload.items())):
+                raise ValidationError({"Idempotency-Key": "A chave já foi usada com outros dados."})
+            return Response(MessageSerializer(existing).data)
+        if not conversation.contact.follow_up_consent_at or conversation.contact.follow_up_opted_out_at:
+            raise ValidationError({"detail": "Registre consentimento do contato antes de enviar template."})
+        try:
+            selected = next((item for item in list_static_utility_templates(conversation.whatsapp_number)
+                             if item["name"] == name and item["language"] == language), None)
+        except (httpx.HTTPError, ValueError):
+            return Response({"detail": "Não foi possível consultar os templates na Meta."}, status=503)
+        if selected is None:
+            raise ValidationError({"detail": "Template aprovado e sem variáveis não encontrado."})
+        with transaction.atomic():
+            conversation = Conversation.objects.select_for_update().get(pk=conversation.pk)
+            if conversation.status == Conversation.Status.CLOSED:
+                raise ValidationError({"detail": "Reabra a conversa antes de enviar template."})
+            existing = Message.objects.filter(idempotency_key=key).first()
+            if existing:
+                if (existing.company_id != conversation.company_id or
+                        existing.conversation_id != conversation.pk or
+                        any(existing.raw_payload.get(field) != value for field, value in payload.items())):
+                    raise ValidationError({"Idempotency-Key": "A chave já foi usada com outros dados."})
+                return Response(MessageSerializer(existing).data)
+            outgoing = Message.objects.create(
+                company_id=conversation.company_id, conversation=conversation,
+                external_id=f"template-pending:{uuid.uuid4()}", idempotency_key=key,
+                direction=Message.Direction.OUTBOUND, message_type="template",
+                text=selected["body"], status=Message.Status.PENDING, raw_payload=payload,
+            )
+            conversation.ai_paused = True
+            conversation.ai_paused_at = timezone.now()
+            conversation.save(update_fields=("ai_paused", "ai_paused_at"))
+        try:
+            external_id = send_whatsapp_template(
+                conversation.whatsapp_number, conversation.contact.wa_id, name, language,
+            )
+        except Exception as exc:
+            logger.exception("Falha ao enviar template; message_id=%s", outgoing.pk)
+            if _definitive_whatsapp_failure(exc):
+                outgoing.status = Message.Status.FAILED
+                outgoing.save(update_fields=("status",))
+            return Response({"detail": "Não foi possível confirmar o envio do template.",
+                             "message": MessageSerializer(outgoing).data}, status=502)
+        outgoing.external_id = external_id
+        outgoing.status = Message.Status.SENT
+        outgoing.sent_at = timezone.now()
+        outgoing.save(update_fields=("external_id", "status", "sent_at"))
+        Conversation.objects.filter(pk=conversation.pk).update(last_message_at=outgoing.sent_at)
+        return Response(MessageSerializer(outgoing).data, status=201)
 
 
 class MessageAttachmentDownloadView(APIView):
