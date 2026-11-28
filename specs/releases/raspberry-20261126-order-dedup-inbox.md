@@ -30,7 +30,7 @@ Os arquivos Compose locais foram preparados com esses digests, mas **não devem 
 
 Se a aplicação falhar, restaurar os Compose e digests anteriores salvos e recriar os serviços antigos. Não reverter automaticamente as migrações aditivas nem restaurar o backup sobre dados criados após a publicação. Investigar antes de repetir o deploy.
 
-## Bloqueio atual
+## Bloqueio registrado em 26/11/2026
 
 O ambiente de execução não resolve `ubuntu.local`; SSH para `192.168.0.6` e `.7` expirou. A sessão Portainer no navegador está na tela de login. Sem acesso ao host, não é possível validar o banco, recriar containers nem afirmar que a versão antiga deixou de executar. O usuário foi solicitado a informar host/usuário SSH ou conectar a VPN necessária.
 
@@ -41,3 +41,13 @@ O ambiente de execução não resolve `ubuntu.local`; SSH para `192.168.0.6` e `
 - Manifestos e ambientes atuais foram preservados em `/home/pi/gesttech-release-20261127/backup/` (permissão privada). O dump do schema `crm` foi validado com `pg_restore --list`, contém dados de 46 tabelas e tem SHA-256 `e7b8f407470d4aa2434e460d3fb6a469c0b93fbb0c731587d6006141b63e49a3`.
 - A imagem backend nova foi baixada para o Raspberry e sua revisão OCI confere com `41e2f4a...`. O Compose candidato altera somente as imagens dos três processos Django/Celery; Redis, ambiente e demais opções permanecem iguais.
 - `manage.py check` passou. O frontend passou em 47 testes, lint e build. Ainda faltam aplicar migrations, atualizar stacks e validar os endpoints e containers depois da publicação.
+
+## Publicação concluída em 27/11/2026
+
+- O usuário atualizou o plano Neon e autorizou explicitamente `git push` e deploy no Raspberry. A consulta ao schema `crm` voltou a funcionar.
+- Backup privado antes das migrations: `/home/pi/gesttech-release-20261127/backup/crm-pre-0023-20261127.dump`, SHA-256 `e7b8f407470d4aa2434e460d3fb6a469c0b93fbb0c731587d6006141b63e49a3`, catálogo validado com dados de 46 tabelas. Compose/ambientes anteriores também preservados no mesmo diretório privado.
+- Backend, worker e agendador antigos foram parados. Migrations aditivas `0023` a `0025` aplicadas uma única vez; `showmigrations` confirma as três como aplicadas. Os novos containers executam a revisão `41e2f4af...`, com Redis preservado.
+- Frontend implantado na revisão `70371da7...` por digest. Ambos os manifestos foram publicados em `main`; os arquivos em cache do Portainer foram alinhados aos digests executados.
+- `/`, `/login`, CSRF, preços públicos e assets responderam 200; rotas de unidades e uso da IA responderam 403 sem sessão. Celery respondeu ao ping e 17 webhooks recentes retornaram 200. Não houve reinícios nem linhas de erro nos logs recentes verificados.
+- Não houve teste de login autenticado nem transação de cobrança. A passagem atual da chave Asaas pelo Compose difere do valor no arquivo privado; não foi alterada sem autorização específica.
+- Recuperação: os Compose e digests anteriores permanecem no backup privado. As migrations aditivas não devem ser revertidas automaticamente; verificar dados criados após o deploy antes de restaurar qualquer backup.
