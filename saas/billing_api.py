@@ -22,13 +22,13 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from .billing import (
-    AsaasClient, BillingProviderError,
-    accessible_companies, asaas_environment, checkout_link, company_billing_available, number_capacity,
-    process_asaas_event, provision_checkout, cancel_subscription_at_period_end,
+    BillingProviderError, accessible_companies, active_environment, checkout_link,
+    company_billing_available, number_capacity, provision_checkout, cancel_subscription_at_period_end,
 )
 from .billing_email import confirm_email, queue_verification_email
 from .business_units import plan_for, unit_capacity
 from .models import BillingCheckout, BillingCustomer, Company, Membership, PlanVersion, WhatsAppNumber
+from .mercado_pago import MercadoPagoClient, MercadoPagoError, reconcile as reconcile_mercado_pago, verify_signature
 
 User = get_user_model()
 
@@ -38,88 +38,33 @@ class PublicPricesView(APIView):
     authentication_classes = ()
 
     def get(self, request):
-        plan = PlanVersion.objects.get(code="basic", version=2)
+        version = 3
+        plan = PlanVersion.objects.get(code="basic", version=version)
         response = Response({
             "first_company_price": str(plan.first_company_monthly_price),
             "extra_company_price": str(plan.extra_company_monthly_price),
             "extra_number_price": str(plan.additional_whatsapp_monthly_price),
             "included_numbers": plan.included_whatsapp_numbers,
             "included_business_units": plan.included_business_units,
+            "provider_name": "Mercado Pago",
+            "test_mode": active_environment() == "sandbox",
         })
         response["Cache-Control"] = "no-store"
         return response
 
 
-def _digits(value):
-    return re.sub(r"\D", "", str(value))
+def _public_test_blocked():
+    return active_environment() == "sandbox" and not settings.DEBUG and not settings.MERCADO_PAGO_ALLOW_PUBLIC_TEST
 
 
-def _valid_cpf(value):
-    if len(value) != 11 or len(set(value)) == 1:
-        return False
-    for length in (9, 10):
-        total = sum(int(value[i]) * (length + 1 - i) for i in range(length))
-        check = (total * 10) % 11
-        if int(value[length]) != (0 if check == 10 else check):
-            return False
-    return True
-
-
-def _valid_cnpj(value):
-    if len(value) != 14 or len(set(value)) == 1:
-        return False
-    for length, weights in ((12, (5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2)),
-                            (13, (6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2))):
-        digit = (sum(int(a) * b for a, b in zip(value[:length], weights)) % 11)
-        if int(value[length]) != (0 if digit < 2 else 11 - digit):
-            return False
-    return True
-
-
-class BillingProfileInput(serializers.Serializer):
+class MercadoPagoProfileInput(serializers.Serializer):
     full_name = serializers.CharField(max_length=160)
-    cpf_cnpj = serializers.CharField(max_length=18)
-    mobile_phone = serializers.CharField(max_length=20)
-    postal_code = serializers.CharField(max_length=10)
-    address = serializers.CharField(max_length=200)
-    address_number = serializers.CharField(max_length=20)
-    complement = serializers.CharField(max_length=100, required=False, allow_blank=True, default="")
-    province = serializers.CharField(max_length=100)
-    city_name = serializers.CharField(max_length=120)
-    state = serializers.CharField(max_length=2)
-
-    def validate_cpf_cnpj(self, value):
-        value = _digits(value)
-        if not (_valid_cpf(value) or _valid_cnpj(value)):
-            raise serializers.ValidationError("Informe CPF ou CNPJ válido.")
-        return value
-
-    def validate_mobile_phone(self, value):
-        value = _digits(value)
-        if value.startswith("55") and len(value) in (12, 13):
-            value = value[2:]
-        if len(value) not in (10, 11):
-            raise serializers.ValidationError("Informe celular com DDD.")
-        return value
-
-    def validate_postal_code(self, value):
-        value = _digits(value)
-        if len(value) != 8:
-            raise serializers.ValidationError("Informe CEP válido.")
-        return value
-
-    def validate_state(self, value):
-        value = value.strip().upper()
-        if value not in {"AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MS", "MG", "PA", "PB", "PR", "PE", "PI", "RJ", "RN", "RS", "RO", "RR", "SC", "SP", "SE", "TO"}:
-            raise serializers.ValidationError("Informe a sigla do estado.")
-        return value
 
 
-class SignupInput(BillingProfileInput):
+class MercadoPagoSignupInput(MercadoPagoProfileInput):
     email = serializers.EmailField(max_length=254)
     password = serializers.CharField(min_length=8, max_length=128, write_only=True)
     company_name = serializers.CharField(max_length=160)
-
     def validate_email(self, value):
         return value.strip().lower()
 
@@ -131,14 +76,14 @@ class SignupInput(BillingProfileInput):
         return value
 
 
-class ExtraCompanyInput(serializers.Serializer):
+class MercadoPagoExtraCompanyInput(serializers.Serializer):
     company_name = serializers.CharField(max_length=160)
-    billing_profile = BillingProfileInput(required=False)
+    billing_profile = MercadoPagoProfileInput(required=False)
     billing_email = serializers.EmailField(max_length=254, required=False)
 
 
-class ExtraNumberInput(serializers.Serializer):
-    billing_profile = BillingProfileInput(required=False)
+class MercadoPagoExtraNumberInput(serializers.Serializer):
+    billing_profile = MercadoPagoProfileInput(required=False)
     billing_email = serializers.EmailField(max_length=254, required=False)
 
 
@@ -151,7 +96,7 @@ def _new_company(name):
 
 def _response(checkout):
     link_available = (checkout.status == BillingCheckout.Status.PENDING
-                      and checkout.asaas_environment == asaas_environment())
+                      and checkout.payment_environment == active_environment())
     return {
         "id": str(checkout.pk), "status_token": str(checkout.status_token),
         "status": checkout.status, "kind": checkout.kind, "amount": str(checkout.amount),
@@ -170,7 +115,7 @@ def _provision_response(checkout):
 
 def _existing_checkout_response(checkout):
     if (checkout.status == BillingCheckout.Status.PENDING
-            and not checkout.asaas_checkout_id and not checkout.checkout_started_at):
+            and not checkout.mercado_pago_subscription_id and not checkout.checkout_started_at):
         return _provision_response(checkout)
     return Response(_response(checkout), status=status.HTTP_200_OK)
 
@@ -182,22 +127,22 @@ class PublicSignupView(APIView):
 
     @method_decorator(csrf_protect)
     def post(self, request):
-        required = (
-            settings.ASAAS_API_KEY, settings.ASAAS_WEBHOOK_AUTH_TOKEN,
-            settings.GESTTECH_PUBLIC_URL, settings.GESTTECH_FROM_EMAIL,
-        )
+        payment_required = (settings.MERCADO_PAGO_ACCESS_TOKEN, settings.MERCADO_PAGO_WEBHOOK_SECRET)
+        required = (*payment_required, settings.GESTTECH_PUBLIC_URL, settings.GESTTECH_FROM_EMAIL)
         smtp_required = (settings.EMAIL_HOST, settings.EMAIL_HOST_USER, settings.EMAIL_HOST_PASSWORD)
+        if _public_test_blocked():
+            return Response({"detail": "Cadastro de teste indisponível neste ambiente público."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         if not all(required) or (not settings.DEBUG and not all(smtp_required)):
             return Response({"detail": "Cadastro temporariamente indisponível. Integração de pagamento ou e-mail não configurada."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         try:
-            AsaasClient()
-        except BillingProviderError:
+            MercadoPagoClient()
+        except (BillingProviderError, MercadoPagoError):
             return Response({"detail": "Cadastro temporariamente indisponível. Integração de pagamento não configurada."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
-        serializer = SignupInput(data=request.data)
+        serializer = MercadoPagoSignupInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         email = data["email"]
-        profile_fields = {field: data[field] for field in BillingProfileInput().fields}
+        profile_fields = {"full_name": data["full_name"]}
         if User.objects.filter(email__iexact=email).exists() or User.objects.filter(username__iexact=email).exists():
             existing_user = User.objects.filter(username__iexact=email, email__iexact=email).first()
             if existing_user and not existing_user.is_active and existing_user.check_password(data["password"]):
@@ -205,30 +150,30 @@ class PublicSignupView(APIView):
                     user=existing_user, kind=BillingCheckout.Kind.FIRST_COMPANY,
                 ).order_by("-created_at").first()
                 if existing_checkout:
-                    if existing_checkout.asaas_environment != asaas_environment():
-                        if BillingCheckout.objects.filter(user=existing_user, status=BillingCheckout.Status.PAID).exists():
-                            raise ValidationError({"detail": "Cadastro anterior possui pagamento. Contate o suporte."})
-                        with transaction.atomic():
-                            previous = BillingCheckout.objects.select_for_update().get(pk=existing_checkout.pk)
-                            current = BillingCheckout.objects.filter(
-                                user=existing_user, kind=BillingCheckout.Kind.FIRST_COMPANY,
-                                asaas_environment=asaas_environment(),
-                            ).order_by("-created_at").first()
-                            if current:
-                                return _existing_checkout_response(current)
-                            if previous.status in {BillingCheckout.Status.PENDING, BillingCheckout.Status.REVIEW}:
-                                previous.status = BillingCheckout.Status.EXPIRED
-                                previous.save(update_fields=["status", "updated_at"])
-                            _profile_for_user(existing_user, profile_fields)
-                            checkout = BillingCheckout.objects.create(
-                                user=existing_user, company=previous.company,
-                                kind=BillingCheckout.Kind.FIRST_COMPANY,
-                                amount=plan_for(previous.company).first_company_monthly_price, asaas_environment=asaas_environment(),
-                            )
-                            queue_verification_email(existing_user.billing_customer.pk)
-                        return _provision_response(checkout)
+                    if existing_checkout.payment_environment != active_environment():
+                        raise ValidationError({"detail": "Cadastro anterior pertence a outro ambiente. Contate o suporte."})
                     queue_verification_email(existing_user.billing_customer.pk)
                     return _existing_checkout_response(existing_checkout)
+                old_membership = Membership.objects.filter(
+                    user=existing_user, role=Membership.Role.OWNER,
+                    company__billing_status=Company.BillingStatus.PENDING,
+                ).select_related("company").order_by("company__created_at").first()
+                if old_membership and old_membership.company.name == data["company_name"]:
+                    with transaction.atomic():
+                        company = Company.objects.select_for_update().get(pk=old_membership.company_id)
+                        if company.billing_checkouts.exists():
+                            raise ValidationError({"detail": "Compra anterior em análise. Contate o suporte."})
+                        company.plan = PlanVersion.objects.get(code="basic", version=3)
+                        company.save(update_fields=["plan"])
+                        profile = _profile_for_user(existing_user, profile_fields)
+                        checkout = BillingCheckout.objects.create(
+                            user=existing_user, company=company,
+                            kind=BillingCheckout.Kind.FIRST_COMPANY,
+                            amount=company.plan.first_company_monthly_price,
+                            payment_environment=active_environment(),
+                        )
+                        queue_verification_email(profile.pk)
+                    return _provision_response(checkout)
             raise ValidationError({"email": "Este e-mail já está cadastrado. Entre na sua conta ou contate o suporte."})
         try:
             with transaction.atomic():
@@ -237,10 +182,11 @@ class PublicSignupView(APIView):
                 user.save(update_fields=["first_name"])
                 company = _new_company(data["company_name"])
                 Membership.objects.create(user=user, company=company, role=Membership.Role.OWNER)
-                profile = BillingCustomer.objects.create(user=user, asaas_environment=asaas_environment(), **profile_fields)
+                profile = BillingCustomer.objects.create(user=user, **profile_fields)
                 checkout = BillingCheckout.objects.create(
                     user=user, company=company, kind=BillingCheckout.Kind.FIRST_COMPANY,
-                    amount=plan_for(company).first_company_monthly_price, asaas_environment=asaas_environment(),
+                    amount=plan_for(company).first_company_monthly_price,
+                    payment_environment=active_environment(),
                 )
                 queue_verification_email(profile.pk)
         except IntegrityError as exc:
@@ -258,7 +204,7 @@ class PublicCheckoutStatusView(APIView):
         response = Response({
             "status": checkout.status, "kind": checkout.kind, "amount": str(checkout.amount),
             "checkout_url": checkout_link(checkout) if (checkout.status == BillingCheckout.Status.PENDING
-                                                     and checkout.asaas_environment == asaas_environment()) else "",
+                                                     and checkout.payment_environment == active_environment()) else "",
             "email_verified": bool(checkout.user.billing_customer.email_verified_at),
             "can_login": checkout.kind == BillingCheckout.Kind.FIRST_COMPANY and checkout.status == BillingCheckout.Status.PAID and checkout.user.is_active,
         })
@@ -314,62 +260,11 @@ def _set_billing_email(user, email):
     user.save(update_fields=["email"])
 
 
-def _recover_email_review(user, *, kind, request_key, request_hash, billing_email, company_name=None, company_id=None):
-    """Retry only when Asaas still has no email, the known definitive validation failure."""
-    query = BillingCheckout.objects.select_for_update().filter(
-        user=user, kind=kind, status=BillingCheckout.Status.REVIEW,
-        asaas_checkout_id__isnull=True, asaas_environment=asaas_environment(),
-    )
-    if company_name is not None:
-        query = query.filter(company__name=company_name)
-    if company_id is not None:
-        query = query.filter(company_id=company_id)
-    with transaction.atomic():
-        checkout = query.order_by("-created_at").first()
-        if checkout is None:
-            if company_name is not None and BillingCheckout.objects.filter(
-                user=user, kind=kind, status=BillingCheckout.Status.REVIEW,
-                asaas_checkout_id__isnull=True, asaas_environment=asaas_environment(),
-            ).exists():
-                raise ValidationError({"detail": "Há uma compra de empresa em análise. Retome com o mesmo nome ou contate o suporte."})
-            return None
-        if BillingCheckout.objects.filter(user=user, request_key=request_key).exclude(pk=checkout.pk).exists():
-            raise ValidationError({"Idempotency-Key": "Chave já usada em outra compra."})
-        profile = BillingCustomer.objects.filter(user=user).first()
-        if profile is None or not profile.asaas_customer_id:
-            raise ValidationError({"detail": "Compra em análise. Contate o suporte antes de tentar novamente."})
-        try:
-            customer = AsaasClient().request("GET", f"/customers/{profile.asaas_customer_id}")
-        except BillingProviderError:
-            raise ValidationError({"detail": "Não foi possível conciliar a compra no Asaas. Tente mais tarde."})
-        if str(customer.get("email") or "").strip():
-            raise ValidationError({"detail": "Compra em análise. Contate o suporte antes de tentar novamente."})
-        _set_billing_email(user, billing_email)
-        checkout.request_key = request_key
-        checkout.request_hash = request_hash
-        checkout.checkout_started_at = None
-        checkout.status = BillingCheckout.Status.PENDING
-        checkout.save(update_fields=["request_key", "request_hash", "checkout_started_at", "status", "updated_at"])
-        return _provision_response(checkout)
-
-
 def _profile_for_user(user, values):
     profile = BillingCustomer.objects.filter(user=user).first()
-    if profile:
-        if profile.asaas_environment != asaas_environment():
-            if not values:
-                raise ValidationError({"billing_profile": "Informe novamente os dados de cobrança para este ambiente Asaas."})
-            if BillingCheckout.objects.filter(user=user, status=BillingCheckout.Status.PAID).exists():
-                raise ValidationError({"detail": "Há uma assinatura em outro ambiente. Contate o suporte."})
-            profile.asaas_customer_id = None
-            profile.asaas_environment = asaas_environment()
-            for field, value in values.items():
-                setattr(profile, field, value)
-            profile.save()
-        return profile
-    if not values:
-        raise ValidationError({"billing_profile": "Informe os dados de cobrança para a primeira compra."})
-    return BillingCustomer.objects.create(user=user, asaas_environment=asaas_environment(), **values)
+    if profile: return profile
+    if not values: raise ValidationError({"billing_profile": "Informe seu nome para a primeira compra."})
+    return BillingCustomer.objects.create(user=user, **values)
 
 
 def _request_key(request):
@@ -381,7 +276,7 @@ def _request_key(request):
 
 def _existing_request(user, request_key, request_hash):
     checkout = BillingCheckout.objects.filter(user=user, request_key=request_key).first()
-    if checkout and checkout.asaas_environment != asaas_environment():
+    if checkout and (checkout.payment_environment != active_environment()):
         raise ValidationError({"Idempotency-Key": "Use uma nova chave para este ambiente de pagamento."})
     if checkout and checkout.request_hash != request_hash:
         raise ValidationError({"Idempotency-Key": "Chave já usada com outros dados."})
@@ -392,8 +287,8 @@ def _recover_pending_checkout(user, *, kind, request_key, request_hash, company_
     """Reuse a checkout whose provider creation was definitively rejected."""
     query = BillingCheckout.objects.select_for_update().filter(
         user=user, kind=kind, status=BillingCheckout.Status.PENDING,
-        asaas_checkout_id__isnull=True, checkout_started_at__isnull=True,
-        asaas_environment=asaas_environment(),
+        mercado_pago_subscription_id__isnull=True,
+        checkout_started_at__isnull=True, payment_environment=active_environment(),
     )
     if company_name is not None:
         query = query.filter(company__name=company_name)
@@ -415,19 +310,14 @@ class ExtraCompanyCheckoutView(APIView):
     throttle_scope = "billing_purchase"
 
     def post(self, request):
+        if _public_test_blocked():
+            return Response({"detail": "Cobrança de teste indisponível neste ambiente público."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         _owner(request)
-        serializer = ExtraCompanyInput(data=request.data)
+        serializer = MercadoPagoExtraCompanyInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         values = serializer.validated_data
         request_key = _request_key(request)
         request_hash = hashlib.sha256(json.dumps(request.data, sort_keys=True, default=str).encode()).hexdigest()
-        recovered = _recover_email_review(
-            request.user, kind=BillingCheckout.Kind.EXTRA_COMPANY,
-            request_key=request_key, request_hash=request_hash,
-            billing_email=values.get("billing_email"), company_name=values["company_name"],
-        )
-        if recovered is not None:
-            return recovered
         existing = _existing_request(request.user, request_key, request_hash)
         if existing:
             return _existing_checkout_response(existing)
@@ -446,7 +336,7 @@ class ExtraCompanyCheckoutView(APIView):
                 checkout = BillingCheckout.objects.create(
                     user=request.user, company=company, kind=BillingCheckout.Kind.EXTRA_COMPANY,
                     amount=plan_for(company).extra_company_monthly_price, request_key=request_key, request_hash=request_hash,
-                    asaas_environment=asaas_environment(),
+                    payment_environment=active_environment(),
                 )
         except IntegrityError:
             existing = _existing_request(request.user, request_key, request_hash)
@@ -460,7 +350,8 @@ class BillingProfileStatusView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def get(self, request):
-        return Response({"configured": BillingCustomer.objects.filter(user=request.user, asaas_environment=asaas_environment()).exists(), "email_required": not bool(request.user.email)})
+        return Response({"configured": BillingCustomer.objects.filter(user=request.user).exists(),
+                         "email_required": not bool(request.user.email), "provider_name": "Mercado Pago"})
 
 
 class ExtraNumberCheckoutView(APIView):
@@ -469,23 +360,18 @@ class ExtraNumberCheckoutView(APIView):
     throttle_scope = "billing_purchase"
 
     def post(self, request, company_id):
+        if _public_test_blocked():
+            return Response({"detail": "Cobrança de teste indisponível neste ambiente público."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         membership = Membership.objects.filter(user=request.user, company_id=company_id, role=Membership.Role.OWNER).select_related("company").first()
         if membership is None and not request.user.is_superuser:
             raise PermissionDenied("Somente o proprietário desta empresa pode contratar números.")
         company = membership.company if membership else Company.objects.get(pk=company_id)
         if not company_billing_available(company):
             raise ValidationError({"detail": "Ative a assinatura da empresa primeiro."})
-        serializer = ExtraNumberInput(data=request.data)
+        serializer = MercadoPagoExtraNumberInput(data=request.data)
         serializer.is_valid(raise_exception=True)
         request_key = _request_key(request)
         request_hash = hashlib.sha256(json.dumps(request.data, sort_keys=True, default=str).encode()).hexdigest()
-        recovered = _recover_email_review(
-            request.user, kind=BillingCheckout.Kind.EXTRA_NUMBER,
-            request_key=request_key, request_hash=request_hash,
-            billing_email=serializer.validated_data.get("billing_email"), company_id=company_id,
-        )
-        if recovered is not None:
-            return recovered
         existing = _existing_request(request.user, request_key, request_hash)
         if existing:
             return _existing_checkout_response(existing)
@@ -502,7 +388,7 @@ class ExtraNumberCheckoutView(APIView):
                 checkout = BillingCheckout.objects.create(
                     user=request.user, company=company, kind=BillingCheckout.Kind.EXTRA_NUMBER,
                     amount=plan_for(company).additional_whatsapp_monthly_price, request_key=request_key, request_hash=request_hash,
-                    asaas_environment=asaas_environment(),
+                    payment_environment=active_environment(),
                 )
         except IntegrityError:
             existing = _existing_request(request.user, request_key, request_hash)
@@ -557,7 +443,7 @@ class SubscriptionListView(APIView):
             "access_until": item.cancel_access_until,
             "cancel_error": item.cancel_error,
             "can_cancel": (item.user_id == request.user.pk and item.status == BillingCheckout.Status.PAID and
-                           not item.cancel_requested_at and bool(item.asaas_subscription_id)),
+                           not item.cancel_requested_at and bool(item.mercado_pago_subscription_id)),
         } for item in checkouts])
 
 
@@ -584,20 +470,37 @@ class SubscriptionCancelView(APIView):
 
 
 @csrf_exempt
-def asaas_webhook(request):
+def mercado_pago_webhook(request):
     if request.method != "POST":
         return JsonResponse({"detail": "Método inválido."}, status=405)
-    expected = settings.ASAAS_WEBHOOK_AUTH_TOKEN
-    supplied = request.headers.get("asaas-access-token", "")
-    if not expected or not hmac.compare_digest(supplied, expected):
-        return JsonResponse({"detail": "Não autorizado."}, status=403)
     if len(request.body) > 128_000:
         return JsonResponse({"detail": "Evento muito grande."}, status=413)
+    data_id = request.GET.get("data.id", "")
+    request_id = request.headers.get("x-request-id", "")
+    if not settings.MERCADO_PAGO_WEBHOOK_SECRET or not verify_signature(
+        signature=request.headers.get("x-signature", ""), request_id=request_id, data_id=data_id,
+    ):
+        return JsonResponse({"detail": "Não autorizado."}, status=403)
     try:
         payload = json.loads(request.body)
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
             raise ValueError("payload")
-        process_asaas_event(payload)
-    except (ValueError, ValidationError):
-        return JsonResponse({"detail": "Evento inválido."}, status=400)
+        topic = payload.get("type")
+        body_id = str(payload["data"].get("id") or "")
+        if body_id.lower() != data_id.lower() or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", data_id):
+            raise ValueError("payload")
+        if topic == "subscription_preapproval":
+            subscription_id = data_id
+        elif topic == "subscription_authorized_payment":
+            invoice = MercadoPagoClient().request("GET", f"/authorized_payments/{data_id}")
+            if str(invoice.get("id")) != data_id:
+                raise ValueError("invoice")
+            subscription_id = str(invoice.get("preapproval_id") or "")
+        else:
+            return JsonResponse({"ok": True})
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", subscription_id):
+            raise ValueError("subscription")
+        reconcile_mercado_pago(subscription_id, event_id=f"mp:{topic}:{request_id}"[:120], event_type=topic)
+    except (ValueError, TypeError, MercadoPagoError, ValidationError):
+        return JsonResponse({"detail": "Evento não conciliado."}, status=400)
     return JsonResponse({"ok": True})

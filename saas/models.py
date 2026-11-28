@@ -146,7 +146,7 @@ class StaffPasswordState(models.Model):
 
 class WhatsAppNumber(models.Model):
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="whatsapp_numbers")
-    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.PROTECT, related_name="whatsapp_numbers")
+    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.RESTRICT, related_name="whatsapp_numbers")
     phone_number_id = models.CharField(max_length=64, unique=True, help_text="ID do número na Meta")
     display_phone_number = models.CharField(max_length=32)
     business_account_id = models.CharField(max_length=64, blank=True)
@@ -230,9 +230,9 @@ class Conversation(models.Model):
         WON = "won", "Ganha"
         LOST = "lost", "Perdida"
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="conversations")
-    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.PROTECT, related_name="conversations")
-    whatsapp_number = models.ForeignKey(WhatsAppNumber, on_delete=models.PROTECT, related_name="conversations")
-    contact = models.ForeignKey(Contact, on_delete=models.PROTECT, related_name="conversations")
+    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.RESTRICT, related_name="conversations")
+    whatsapp_number = models.ForeignKey(WhatsAppNumber, on_delete=models.RESTRICT, related_name="conversations")
+    contact = models.ForeignKey(Contact, on_delete=models.RESTRICT, related_name="conversations")
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.OPEN)
     lead_stage = models.CharField(max_length=80, blank=True)
     lead_data = models.JSONField(default=dict, blank=True)
@@ -285,8 +285,8 @@ class Order(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="orders")
-    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.PROTECT, related_name="orders")
-    conversation = models.ForeignKey(Conversation, on_delete=models.PROTECT, related_name="orders")
+    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.RESTRICT, related_name="orders")
+    conversation = models.ForeignKey(Conversation, on_delete=models.RESTRICT, related_name="orders")
     status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING)
     items = models.JSONField(default=list, blank=True)
     total = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
@@ -426,7 +426,7 @@ def knowledge_upload_path(instance, filename):
 
 class KnowledgeBase(models.Model):
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="knowledge_bases")
-    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.PROTECT, related_name="knowledge_bases")
+    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.RESTRICT, related_name="knowledge_bases")
     name = models.CharField(max_length=120)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -492,7 +492,7 @@ class MediaCategory(models.Model):
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="media_categories")
     name = models.CharField(max_length=120)
     parent = models.ForeignKey(
-        "self", null=True, blank=True, on_delete=models.PROTECT, related_name="children"
+        "self", null=True, blank=True, on_delete=models.RESTRICT, related_name="children"
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -535,7 +535,7 @@ class MediaAsset(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="media_assets")
-    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.PROTECT, related_name="media_assets")
+    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.RESTRICT, related_name="media_assets")
     name = models.CharField(max_length=200)
     description = models.TextField(max_length=4000)
     category = models.ForeignKey(
@@ -592,11 +592,13 @@ def create_default_business_unit(sender, instance, created, **kwargs):
     if not created:
         return
     plan, _ = PlanVersion.objects.get_or_create(
-        code="basic", version=2,
+        code="basic", version=3,
         defaults={
-            "name": "Básico", "included_business_units": 2,
-            "included_whatsapp_numbers": 2,
-            "additional_whatsapp_monthly_price": Decimal("30.00"),
+            "name": "Básico", "included_business_units": 1,
+            "included_whatsapp_numbers": 1,
+            "first_company_monthly_price": Decimal("149.90"),
+            "extra_company_monthly_price": Decimal("89.90"),
+            "additional_whatsapp_monthly_price": Decimal("29.90"),
         },
     )
     if instance.plan_id is None:
@@ -630,7 +632,7 @@ class CatalogItem(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="catalog_items")
-    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.PROTECT, related_name="catalog_items")
+    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.RESTRICT, related_name="catalog_items")
     category = models.ForeignKey(CatalogCategory, on_delete=models.SET_NULL, null=True, blank=True)
     name = models.CharField(max_length=200)
     kind = models.CharField(max_length=12, choices=Kind.choices)
@@ -698,10 +700,10 @@ class Sale(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="sales")
-    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.PROTECT, related_name="sales")
-    contact = models.ForeignKey(Contact, on_delete=models.PROTECT, related_name="sales")
-    conversation = models.ForeignKey(Conversation, on_delete=models.PROTECT, null=True, blank=True, related_name="sales")
-    order = models.ForeignKey(Order, on_delete=models.PROTECT, null=True, blank=True, related_name="sales")
+    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.RESTRICT, related_name="sales")
+    contact = models.ForeignKey(Contact, on_delete=models.RESTRICT, related_name="sales")
+    conversation = models.ForeignKey(Conversation, on_delete=models.RESTRICT, null=True, blank=True, related_name="sales")
+    order = models.ForeignKey(Order, on_delete=models.RESTRICT, null=True, blank=True, related_name="sales")
     responsible = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="responsible_sales")
     responsible_name = models.CharField(max_length=160, blank=True)
     confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="confirmed_sales")
@@ -739,7 +741,7 @@ class Sale(models.Model):
 
 
 class SaleLine(models.Model):
-    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="lines")
+    sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="lines")
     catalog_item = models.ForeignKey(CatalogItem, on_delete=models.SET_NULL, null=True, blank=True)
     name = models.CharField(max_length=200)
     kind = models.CharField(max_length=12, choices=CatalogItem.Kind.choices)
@@ -753,7 +755,7 @@ class SaleLine(models.Model):
 
 
 class SaleExpense(models.Model):
-    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="expenses")
+    sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="expenses")
     name = models.CharField(max_length=160)
     amount = models.DecimalField(max_digits=12, decimal_places=2)
 
@@ -764,7 +766,7 @@ class SalePayment(models.Model):
         REFUND = "refund", "Reembolso"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="payments")
+    sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="payments")
     kind = models.CharField(max_length=12, choices=Kind.choices)
     amount = models.DecimalField(max_digits=14, decimal_places=2)
     occurred_at = models.DateTimeField()
@@ -773,7 +775,7 @@ class SalePayment(models.Model):
     fee_percent = models.DecimalField(max_digits=6, decimal_places=3, null=True, blank=True)
     fee_fixed = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     fee_amount = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
-    related_receipt = models.ForeignKey("self", on_delete=models.PROTECT, null=True, blank=True)
+    related_receipt = models.ForeignKey("self", on_delete=models.RESTRICT, null=True, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
     idempotency_key = models.CharField(max_length=128)
     payload_hash = models.CharField(max_length=64)
@@ -785,7 +787,7 @@ class SalePayment(models.Model):
 
 
 class SaleEvent(models.Model):
-    sale = models.ForeignKey(Sale, on_delete=models.PROTECT, related_name="events")
+    sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="events")
     actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True)
     kind = models.CharField(max_length=32)
     details = models.JSONField(default=dict, blank=True)
@@ -794,24 +796,16 @@ class SaleEvent(models.Model):
 
 class BillingCustomer(models.Model):
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="billing_customer")
-    asaas_customer_id = models.CharField(max_length=80, blank=True, unique=True, null=True)
-    asaas_environment = models.CharField(max_length=10, default="sandbox")
     email_verified_at = models.DateTimeField(null=True, blank=True)
     full_name = models.CharField(max_length=160)
-    cpf_cnpj = models.CharField(max_length=14)
-    mobile_phone = models.CharField(max_length=16)
-    postal_code = models.CharField(max_length=8)
-    address = models.CharField(max_length=200)
-    address_number = models.CharField(max_length=20)
-    complement = models.CharField(max_length=100, blank=True)
-    province = models.CharField(max_length=100)
-    city_name = models.CharField(max_length=120)
-    state = models.CharField(max_length=2)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
 
 class BillingCheckout(models.Model):
+    class Provider(models.TextChoices):
+        MERCADO_PAGO = "mercado_pago", "Mercado Pago"
+
     class Kind(models.TextChoices):
         FIRST_COMPANY = "first_company", "Primeira empresa"
         EXTRA_COMPANY = "extra_company", "Empresa adicional"
@@ -827,16 +821,16 @@ class BillingCheckout(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="billing_checkouts")
-    company = models.ForeignKey(Company, on_delete=models.PROTECT, related_name="billing_checkouts")
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="billing_checkouts")
     kind = models.CharField(max_length=16, choices=Kind.choices)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
     amount = models.DecimalField(max_digits=8, decimal_places=2)
-    asaas_environment = models.CharField(max_length=10, default="sandbox")
+    provider = models.CharField(max_length=16, choices=Provider.choices, default=Provider.MERCADO_PAGO)
+    payment_environment = models.CharField(max_length=10, default="sandbox")
     request_key = models.CharField(max_length=128, blank=True)
     request_hash = models.CharField(max_length=64, blank=True)
     status_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
-    asaas_checkout_id = models.CharField(max_length=80, null=True, blank=True, unique=True)
-    asaas_subscription_id = models.CharField(max_length=80, null=True, blank=True, unique=True)
+    mercado_pago_subscription_id = models.CharField(max_length=80, null=True, blank=True, unique=True)
     last_payment_id = models.CharField(max_length=80, blank=True)
     last_due_date = models.DateField(null=True, blank=True)
     overdue_since = models.DateTimeField(null=True, blank=True)
@@ -858,7 +852,7 @@ class BillingCheckout(models.Model):
 class BillingEvent(models.Model):
     event_id = models.CharField(max_length=120, unique=True)
     event_type = models.CharField(max_length=80)
-    checkout = models.ForeignKey(BillingCheckout, on_delete=models.PROTECT, null=True, blank=True)
+    checkout = models.ForeignKey(BillingCheckout, on_delete=models.CASCADE, null=True, blank=True)
     received_at = models.DateTimeField(auto_now_add=True)
 
 

@@ -150,22 +150,24 @@ def send_warm_follow_up(conversation_id):
     return "sent"
 
 
-@shared_task(autoretry_for=(Exception,), retry_backoff=True, max_retries=8)
-def reconcile_asaas_checkout(checkout_id):
-    from .billing import reconcile_checkout
-    return reconcile_checkout(checkout_id)
+@shared_task(autoretry_for=(Exception,), retry_backoff=True, max_retries=5)
+def reconcile_mercado_pago_checkout(subscription_id):
+    from .mercado_pago import reconcile
+    return reconcile(subscription_id)
 
 
 @shared_task
-def reconcile_asaas_billing():
-    """Daily safety net for delayed or missed renewal Webhooks."""
+def reconcile_mercado_pago_billing():
+    """Safety net for missed subscription and invoice notifications."""
     from .models import BillingCheckout
-    from .billing import asaas_environment
-    for checkout_id in BillingCheckout.objects.filter(
-        status=BillingCheckout.Status.PAID,
-        asaas_environment=asaas_environment(),
-    ).values_list("pk", flat=True).iterator(chunk_size=200):
-        reconcile_asaas_checkout.delay(str(checkout_id))
+    from .mercado_pago import mode
+    for subscription_id in BillingCheckout.objects.filter(
+        provider=BillingCheckout.Provider.MERCADO_PAGO,
+        payment_environment=mode(),
+        status__in=[BillingCheckout.Status.PAID, BillingCheckout.Status.PENDING],
+        mercado_pago_subscription_id__isnull=False,
+    ).values_list("mercado_pago_subscription_id", flat=True).iterator(chunk_size=200):
+        reconcile_mercado_pago_checkout.delay(subscription_id)
 
 
 @shared_task(autoretry_for=(Exception,), retry_backoff=True, max_retries=3)

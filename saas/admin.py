@@ -76,14 +76,33 @@ class CompanyAdmin(admin.ModelAdmin):
 
     def get_actions(self, request):
         actions = super().get_actions(request)
+        actions.pop("delete_selected", None)
         if not request.user.is_superuser:
             for name in self.actions:
                 actions.pop(name, None)
-            actions.pop("delete_selected", None)
         return actions
 
     def has_delete_permission(self, request, obj=None):
-        return request.user.is_superuser and super().has_delete_permission(request, obj)
+        if not super().has_delete_permission(request, obj):
+            return False
+        if not request.user.is_superuser:
+            scope = Membership.objects.filter(user=request.user, role__in=(Membership.Role.OWNER, Membership.Role.ADMIN))
+            if obj is not None:
+                scope = scope.filter(company=obj)
+            if not scope.exists():
+                return False
+        if obj is not None and obj.billing_checkouts.filter(
+            mercado_pago_subscription_id__isnull=False,
+            status__in=(BillingCheckout.Status.PENDING, BillingCheckout.Status.REVIEW, BillingCheckout.Status.PAID),
+        ).exists():
+            return False
+        return True
+
+    def get_deleted_objects(self, objs, request):
+        deleted, counts, _child_permissions, protected = super().get_deleted_objects(objs, request)
+        # Authorization is scoped to this company above; its dependent rows
+        # must be removed as one operation even without per-model delete grants.
+        return deleted, counts, set(), protected
 
     def has_add_permission(self, request):
         # Company creation controls billing entitlement.
@@ -129,7 +148,7 @@ class CompanyAdmin(admin.ModelAdmin):
         if operation == "grant":
             self.message_user(request, "Contas de usuário inativas ainda precisam ser ativadas no Admin para entrar.", messages.WARNING)
         if operation == "archive":
-            self.message_user(request, "Arquivar não cancela cobrança no Asaas. Confira os checkouts e assinaturas da empresa no provedor.", messages.WARNING)
+            self.message_user(request, "Arquivar não cancela cobranças no Mercado Pago. Confira as assinaturas da empresa.", messages.WARNING)
 
     @admin.action(description="Conceder teste por 7 dias")
     def grant_trial_7(self, request, queryset):
@@ -173,16 +192,15 @@ class BillingAuditAdmin(admin.ModelAdmin):
 
 @admin.register(BillingCheckout)
 class BillingCheckoutAdmin(BillingAuditAdmin):
-    list_display = ("id", "company", "user", "kind", "status", "asaas_environment", "created_at")
-    list_filter = ("kind", "status", "asaas_environment")
-    search_fields = ("company__name", "user__email", "asaas_checkout_id", "asaas_subscription_id")
+    list_display = ("id", "company", "user", "kind", "status", "provider", "payment_environment", "created_at")
+    list_filter = ("kind", "status", "provider", "payment_environment")
+    search_fields = ("company__name", "user__email", "mercado_pago_subscription_id")
 
 
 @admin.register(BillingCustomer)
 class BillingCustomerAdmin(BillingAuditAdmin):
-    list_display = ("user", "asaas_environment", "email_verified_at", "created_at")
-    search_fields = ("user__email", "asaas_customer_id")
-    exclude = ("cpf_cnpj", "mobile_phone", "postal_code", "address", "address_number", "complement", "province", "city_name", "state")
+    list_display = ("user", "email_verified_at", "created_at")
+    search_fields = ("user__email",)
 
 
 @admin.register(BillingEvent)

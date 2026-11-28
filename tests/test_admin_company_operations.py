@@ -11,7 +11,7 @@ from django.urls import reverse
 from django.test import RequestFactory
 from django.utils import timezone
 
-from saas.billing import accessible_companies, asaas_environment, company_billing_available, number_billing_available
+from saas.billing import accessible_companies, active_environment, company_billing_available, number_billing_available
 from saas.admin import BillingAuditAdmin, BusinessUnitReviewAdmin, PlanVersionAdmin
 from saas.models import BillingCheckout, CatalogCategory, CatalogItem, Company, KnowledgeChunk, PlanPriceRevision, Sale
 
@@ -94,13 +94,14 @@ def test_trial_grant_expires_without_changing_checkout(client, tenant_data, days
     assert client.get(reverse("api-company", args=[company.pk])).status_code == 404
 
 
-def test_archive_preserves_sales_and_checkout_and_restore_rechecks_access(client, tenant_data):
+def test_archive_preserves_sales_and_checkout_and_restore_rechecks_access(client, tenant_data, settings):
+    settings.MERCADO_PAGO_ALLOW_PUBLIC_TEST = True
     company = tenant_data["company"]
     checkout = BillingCheckout.objects.create(
         company=company, user=tenant_data["user"],
         kind=BillingCheckout.Kind.FIRST_COMPANY,
         status=BillingCheckout.Status.PAID, amount=Decimal("249.90"),
-        asaas_environment=asaas_environment(),
+        payment_environment=active_environment(),
     )
     sale = Sale.objects.create(
         company=company, contact=tenant_data["contact"], sold_at=timezone.now(),
@@ -178,7 +179,8 @@ def test_only_superuser_can_edit_and_request_deletion_of_billing_history(client,
     assert client.post(change_url, {
         "user": str(checkout.user_id), "company": str(checkout.company_id),
         "kind": checkout.kind, "status": BillingCheckout.Status.REVIEW,
-        "amount": "249.90", "asaas_environment": checkout.asaas_environment,
+        "amount": "249.90", "provider": checkout.provider,
+        "payment_environment": checkout.payment_environment,
         "_save": "Salvar",
     }).status_code == 302
     checkout.refresh_from_db()
@@ -200,6 +202,57 @@ def test_only_superuser_can_edit_and_request_deletion_of_billing_history(client,
     client.force_login(superuser)
     assert client.post(delete_url, {"post": "yes"}).status_code == 302
     assert not BillingCheckout.objects.filter(pk=checkout.pk).exists()
+
+
+def test_company_admin_cascades_related_data_for_authorized_staff_only(client, tenant_data):
+    company = tenant_data["company"]
+    other = tenant_data["company_b"]
+    staff = tenant_data["user"]
+    staff.is_staff = True
+    staff.save(update_fields=["is_staff"])
+    staff.user_permissions.add(*Permission.objects.filter(codename__in=("view_company", "delete_company")))
+    sale = Sale.objects.create(
+        company=company, contact=tenant_data["contact"], conversation=tenant_data["conversation"],
+        sold_at=timezone.now(), subtotal=Decimal("10.00"), total=Decimal("10.00"),
+        idempotency_key="cascade-test", payload_hash="test",
+    )
+    from saas.models import BillingEvent, SaleLine
+    SaleLine.objects.create(sale=sale, name="Serviço", kind="service", quantity=1,
+                            unit="unidade", unit_price=10, line_total=10)
+    checkout = BillingCheckout.objects.create(
+        company=company, user=staff, kind=BillingCheckout.Kind.FIRST_COMPANY,
+        amount=Decimal("149.90"), status=BillingCheckout.Status.PENDING,
+    )
+    event = BillingEvent.objects.create(event_id="cascade-event", event_type="subscription_preapproval", checkout=checkout)
+    client.force_login(staff)
+    own_url = reverse("admin:saas_company_delete", args=[company.pk])
+    other_url = reverse("admin:saas_company_delete", args=[other.pk])
+    assert client.get(own_url).status_code == 200
+    assert client.post(other_url, {"post": "yes"}).status_code in (302, 403, 404)
+    assert Company.objects.filter(pk=other.pk).exists()
+    assert client.post(own_url, {"post": "yes"}).status_code == 302
+    assert not Company.objects.filter(pk=company.pk).exists()
+    assert not Sale.objects.filter(pk=sale.pk).exists()
+    assert not BillingCheckout.objects.filter(pk=checkout.pk).exists()
+    assert not BillingEvent.objects.filter(pk=event.pk).exists()
+    assert Company.objects.filter(pk=other.pk).exists()
+
+
+def test_company_admin_blocks_deletion_with_live_subscription(client, tenant_data):
+    company = tenant_data["company"]
+    staff = tenant_data["user"]
+    staff.is_staff = True
+    staff.save(update_fields=["is_staff"])
+    staff.user_permissions.add(*Permission.objects.filter(codename__in=("view_company", "delete_company")))
+    BillingCheckout.objects.create(
+        company=company, user=staff, kind=BillingCheckout.Kind.FIRST_COMPANY,
+        amount=Decimal("149.90"), status=BillingCheckout.Status.PAID,
+        mercado_pago_subscription_id="live-subscription-test",
+    )
+    client.force_login(staff)
+    url = reverse("admin:saas_company_delete", args=[company.pk])
+    assert client.post(url, {"post": "yes"}).status_code == 403
+    assert Company.objects.filter(pk=company.pk).exists()
 
 
 def test_manual_catalog_item_rejects_cross_company_relations(tenant_data):
@@ -241,5 +294,5 @@ def test_plan_price_requires_reason_and_superuser(client, tenant_data):
     assert response.status_code == 200
     assert "Informe um motivo" in response.content.decode()
     plan.refresh_from_db()
-    assert plan.additional_whatsapp_monthly_price == Decimal("30.00")
+    assert plan.additional_whatsapp_monthly_price == Decimal("29.90")
     assert not PlanPriceRevision.objects.exists()

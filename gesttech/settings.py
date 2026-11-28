@@ -150,10 +150,11 @@ WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN", "")
 META_APP_ID = os.getenv("META_APP_ID", "")
 META_EMBEDDED_SIGNUP_CONFIG_ID = os.getenv("META_EMBEDDED_SIGNUP_CONFIG_ID", "")
 WHATSAPP_TOKEN_ENCRYPTION_KEY = os.getenv("WHATSAPP_TOKEN_ENCRYPTION_KEY", "")
-ASAAS_API_KEY = os.getenv("ASAAS_API_KEY", "")
-ASAAS_BASE_URL = os.getenv("ASAAS_BASE_URL", "https://api-sandbox.asaas.com/v3")
-ASAAS_ALLOW_PRODUCTION = env_bool("ASAAS_ALLOW_PRODUCTION")
-ASAAS_WEBHOOK_AUTH_TOKEN = os.getenv("ASAAS_WEBHOOK_AUTH_TOKEN", "")
+MERCADO_PAGO_ACCESS_TOKEN = os.getenv("MERCADO_PAGO_ACCESS_TOKEN", "")
+MERCADO_PAGO_WEBHOOK_SECRET = os.getenv("MERCADO_PAGO_WEBHOOK_SECRET", "")
+MERCADO_PAGO_MODE = os.getenv("MERCADO_PAGO_MODE", "test").strip().lower()
+MERCADO_PAGO_ALLOW_PRODUCTION = env_bool("MERCADO_PAGO_ALLOW_PRODUCTION")
+MERCADO_PAGO_ALLOW_PUBLIC_TEST = env_bool("MERCADO_PAGO_ALLOW_PUBLIC_TEST")
 GESTTECH_PUBLIC_URL = os.getenv("GESTTECH_PUBLIC_URL", "http://localhost:5173" if DEBUG else "")
 GESTTECH_FROM_EMAIL = os.getenv("GESTTECH_FROM_EMAIL", "")
 EMAIL_HOST = os.getenv("EMAIL_HOST", "localhost")
@@ -167,8 +168,8 @@ CELERY_BEAT_SCHEDULE = {
         "task": "saas.tasks.scan_warm_follow_ups",
         "schedule": 10 * 60,
     },
-    "reconcile-asaas-billing-daily": {
-        "task": "saas.tasks.reconcile_asaas_billing",
+    "reconcile-mercado-pago-billing-daily": {
+        "task": "saas.tasks.reconcile_mercado_pago_billing",
         "schedule": 24 * 60 * 60,
     },
 }

@@ -48,7 +48,7 @@ from .team_invites import AcceptTeamInviteView
 from .staff_api import StaffCreateView, InitialPasswordView
 from .billing_api import (
     PublicSignupView, PublicCheckoutStatusView, ExtraCompanyCheckoutView,
-    ExtraNumberCheckoutView, BillingQuotaView, BillingProfileStatusView, asaas_webhook,
+    ExtraNumberCheckoutView, BillingQuotaView, BillingProfileStatusView,
     PublicVerifyEmailView, PublicResendEmailView, PublicPricesView,
     SubscriptionListView, SubscriptionCancelView,
 )
@@ -61,7 +61,6 @@ from .commercial_api import (
 from .unit_api import UnitListView, UnitDetailView, NumberUnitView, DocumentShareView
 
 urlpatterns = [
-    path("webhooks/asaas/", asaas_webhook, name="asaas-webhook"),
     path("v1/public/signup/", PublicSignupView.as_view(), name="api-public-signup"),
     path("v1/public/prices/", PublicPricesView.as_view(), name="api-public-prices"),
     path("v1/public/team-invites/accept/", AcceptTeamInviteView.as_view(), name="api-team-invite-accept"),

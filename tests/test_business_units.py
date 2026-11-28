@@ -18,12 +18,28 @@ from saas.billing import number_capacity
 from saas.business_units import create_unit, default_unit
 from saas.models import (
     BusinessUnit, CatalogItem, Company, Conversation, KnowledgeBase, KnowledgeChunk,
-    KnowledgeDocument, KnowledgeDocumentShare, MediaAsset, Membership, Order, Sale, WhatsAppNumber,
+    KnowledgeDocument, KnowledgeDocumentShare, MediaAsset, Membership, Order, PlanVersion, Sale, WhatsAppNumber,
 )
 from saas.services import answer_with_rag, authorized_chunks, authorized_media
 
 
 pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture(autouse=True)
+def allow_multiple_units_in_existing_multi_unit_scenarios(request):
+    if "tenant_data" not in request.fixturenames:
+        return
+    company = request.getfixturevalue("tenant_data")["company"]
+    plan = PlanVersion.objects.create(
+        code="multiunit-test", version=1, name="Cenário com múltiplas unidades",
+        included_business_units=2, included_whatsapp_numbers=2,
+        first_company_monthly_price=Decimal("149.90"),
+        extra_company_monthly_price=Decimal("89.90"),
+        additional_whatsapp_monthly_price=Decimal("29.90"),
+    )
+    company.plan = plan
+    company.save(update_fields=["plan"])
 
 
 def post_json(client, url, payload, **headers):
@@ -35,10 +51,10 @@ def test_new_company_gets_default_unit_and_versioned_plan():
     unit = default_unit(company)
     assert unit.name == "Geral" and unit.is_default and unit.is_active
     assert company.business_units.count() == 1
-    assert company.plan.version == 2
-    assert company.plan.included_business_units == 2
-    assert company.plan.included_whatsapp_numbers == 2
-    assert company.plan.additional_whatsapp_monthly_price == Decimal("30.00")
+    assert company.plan.version == 3
+    assert company.plan.included_business_units == 1
+    assert company.plan.included_whatsapp_numbers == 1
+    assert company.plan.additional_whatsapp_monthly_price == Decimal("29.90")
 
 
 def test_unit_limit_counts_inactive(tenant_data):

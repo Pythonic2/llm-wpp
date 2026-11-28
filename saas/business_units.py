@@ -11,7 +11,7 @@ from .models import BusinessUnit, BusinessUnitEvent, Company, PlanVersion
 def plan_for(company):
     if company.plan_id:
         return company.plan
-    return PlanVersion.objects.get(code="basic", version=2)
+    return PlanVersion.objects.get(code="basic", version=3)
 
 
 def default_unit(company):

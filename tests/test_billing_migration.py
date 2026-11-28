@@ -1,0 +1,48 @@
+"""Exercise cleanup of abandoned checkout attempts on historical schema."""
+
+from decimal import Decimal
+
+import pytest
+from django.conf import settings
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+
+from saas.models import BillingCheckout, BillingCustomer, BillingEvent, Company
+
+
+@pytest.mark.django_db(transaction=True)
+def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
+    before = ("saas", "0027_mercado_pago_checkout")
+    latest = ("saas", "0030_remove_old_billing_profile")
+    executor = MigrationExecutor(connection)
+    executor.migrate([before])
+    historical = executor.loader.project_state([before]).apps
+    User = historical.get_model(*settings.AUTH_USER_MODEL.split("."))
+    Plan = historical.get_model("saas", "PlanVersion")
+    OldCompany = historical.get_model("saas", "Company")
+    Customer = historical.get_model("saas", "BillingCustomer")
+    Checkout = historical.get_model("saas", "BillingCheckout")
+    Event = historical.get_model("saas", "BillingEvent")
+    user = User.objects.create(username="legacy-migration-buyer", email="buyer@example.test")
+    company = OldCompany.objects.create(name="Antes", slug="before-migration", plan=Plan.objects.get(code="basic", version=2))
+    Customer.objects.create(user=user, full_name="Buyer", asaas_customer_id="legacy-customer-test")
+    pending = Checkout.objects.create(
+        user=user, company=company, kind="first_company", status="pending",
+        amount=Decimal("249.90"), provider="asaas", asaas_checkout_id="legacy-attempt-test",
+    )
+    Event.objects.create(event_id="legacy-event-test", event_type="CHECKOUT_PAID", checkout=pending)
+    paid = Checkout.objects.create(
+        user=user, company=company, kind="extra_number", status="paid",
+        amount=Decimal("29.90"), provider="asaas", asaas_subscription_id="legacy-sub-test",
+    )
+    try:
+        with pytest.raises(RuntimeError, match="cobrança antiga paga"):
+            MigrationExecutor(connection).migrate([latest])
+        Checkout.objects.filter(pk=paid.pk).delete()
+        MigrationExecutor(connection).migrate([latest])
+        assert not BillingCheckout.objects.filter(pk=pending.pk).exists()
+        assert not BillingEvent.objects.filter(event_id="legacy-event-test").exists()
+        assert BillingCustomer.objects.filter(user_id=user.pk).exists()
+        assert Company.objects.get(pk=company.pk).plan.version == 3
+    finally:
+        MigrationExecutor(connection).migrate([latest])
