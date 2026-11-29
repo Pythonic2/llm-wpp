@@ -119,7 +119,7 @@ def test_unit_api_is_company_scoped_and_requires_admin(client, tenant_data):
     assert BusinessUnit.objects.get(pk=unit_id).is_active is False
 
 
-def test_numbers_can_share_or_split_units_and_move_preserves_conversations(client, tenant_data):
+def test_new_number_and_unit_move_are_blocked_in_existing_company(client, tenant_data):
     company = tenant_data["company"]
     first = tenant_data["number"]
     first.business_unit = default_unit(company)
@@ -131,15 +131,13 @@ def test_numbers_can_share_or_split_units_and_move_preserves_conversations(clien
     client.force_login(tenant_data["user"])
     url = reverse("api-whatsapp-numbers", args=[company.pk])
     second = post_json(client, url, {"phone_number_id": "second", "display_phone_number": "+5511999999", "business_unit_id": str(first.business_unit_id)})
-    assert second.status_code == 201, second.content
-    second_number = WhatsAppNumber.objects.get(pk=second.json()["id"])
-    assert second_number.business_unit_id == first.business_unit_id
-    moved = client.patch(reverse("api-number-unit", args=[company.pk, second_number.pk]), json.dumps({"business_unit_id": str(events.pk)}), content_type="application/json")
-    assert moved.status_code == 200
+    assert second.status_code == 400, second.content
+    moved = client.patch(reverse("api-number-unit", args=[company.pk, first.pk]), json.dumps({"business_unit_id": str(events.pk)}), content_type="application/json")
+    assert moved.status_code == 400
     original.refresh_from_db()
-    second_number.refresh_from_db()
+    first.refresh_from_db()
     assert original.business_unit_id == first.business_unit_id
-    assert second_number.business_unit_id == events.pk
+    assert first.business_unit_id == default_unit(company).pk
 
 
 def test_rag_only_returns_owned_or_explicitly_shared_documents(tenant_data):
@@ -259,13 +257,15 @@ def test_webhook_uses_receiving_number_unit_and_keeps_old_conversation(client, t
     assert old.business_unit_id == default_unit(company).pk
 
 
-def test_manual_sale_requires_unit_and_dashboard_can_consolidate(client, tenant_data):
+def test_manual_sale_defaults_to_company_and_dashboard_can_consolidate(client, tenant_data):
     company = tenant_data["company"]
     events = create_unit(company, tenant_data["user"], name="Eventos", slug="eventos")
     client.force_login(tenant_data["user"])
     payload = {"contact_id": tenant_data["contact"].pk, "sold_at": timezone.now().isoformat(), "lines": [{"name": "Serviço", "kind": "service", "quantity": "1", "unit_price": "10.00"}]}
     url = reverse("api-sales", args=[company.pk])
-    assert post_json(client, url, payload, HTTP_IDEMPOTENCY_KEY="sale-no-unit").status_code == 400
+    default_sale = post_json(client, url, payload, HTTP_IDEMPOTENCY_KEY="sale-no-unit")
+    assert default_sale.status_code == 201
+    assert Sale.objects.get(pk=default_sale.json()["id"]).business_unit_id == default_unit(company).pk
     payload["business_unit_id"] = str(events.pk)
     result = post_json(client, url, payload, HTTP_IDEMPOTENCY_KEY="sale-events")
     assert result.status_code == 201, result.content
@@ -277,7 +277,7 @@ def test_manual_sale_requires_unit_and_dashboard_can_consolidate(client, tenant_
     scoped = client.get(reverse("api-finance-dashboard", args=[company.pk]), {"business_unit_id": str(events.pk)}).json()
     consolidated = client.get(reverse("api-finance-dashboard", args=[company.pk])).json()
     assert scoped["registered_revenue"] == "10.00"
-    assert consolidated["registered_revenue"] == "17.00"
+    assert consolidated["registered_revenue"] == "27.00"
     csv_url = reverse("api-sales-report", args=[company.pk])
     scoped_csv = client.get(csv_url, {"business_unit_id": str(events.pk)}).content.decode()
     company_csv = client.get(csv_url).content.decode()

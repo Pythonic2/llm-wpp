@@ -128,6 +128,8 @@ def test_order_notice_timeout_is_unknown_and_never_retried_blindly(send, client,
 @patch("saas.api.verify_embedded_signup_assets")
 @patch("saas.api.exchange_embedded_signup_code", return_value="customer-token")
 def test_embedded_signup_accepts_coexistence_without_phone_id(exchange, verify, subscribe, register, sync, client, tenant_data, settings):
+    tenant_data["number"].is_active = False
+    tenant_data["number"].save(update_fields=["is_active"])
     settings.WHATSAPP_TOKEN_ENCRYPTION_KEY = Fernet.generate_key().decode()
     settings.META_APP_ID = "app-id"
     settings.META_EMBEDDED_SIGNUP_CONFIG_ID = "config-id"

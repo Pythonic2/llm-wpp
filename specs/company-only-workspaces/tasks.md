@@ -1,0 +1,3 @@
+- [x] APIs e quota sem novas atividades/números na mesma empresa
+- [x] Interface e aviso nos uploads
+- [x] Testes e revisão

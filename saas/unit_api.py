@@ -10,8 +10,7 @@ from rest_framework.views import APIView
 
 from .api import _company_for_request
 from .business_units import resolve_unit, set_unit_active, unit_capacity
-from .billing import assert_number_capacity
-from .models import BusinessUnit, BusinessUnitEvent, KnowledgeDocument, KnowledgeDocumentShare, WhatsAppNumber
+from .models import BusinessUnit, BusinessUnitEvent, KnowledgeDocument, KnowledgeDocumentShare
 
 
 class BusinessUnitSerializer(serializers.ModelSerializer):
@@ -42,7 +41,7 @@ class UnitListView(APIView):
 
     def post(self, request, company_id):
         _company_for_request(request, company_id, "admin")
-        raise ValidationError({"detail": "Unidades adicionais são criadas após a confirmação do pagamento."})
+        raise ValidationError({"detail": "Para outro segmento ou número, contrate uma nova empresa."})
 
 
 class UnitDetailView(APIView):
@@ -88,24 +87,8 @@ class NumberUnitView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def patch(self, request, company_id, number_id):
-        company, _ = _company_for_request(request, company_id, "admin")
-        if not request.data.get("business_unit_id"):
-            raise ValidationError({"business_unit_id": "Informe a unidade de destino."})
-        unit = resolve_unit(company, request.data.get("business_unit_id"))
-        with transaction.atomic():
-            number = WhatsAppNumber.objects.select_for_update().filter(company=company, pk=number_id).first()
-            if number is None:
-                raise NotFound("Número não encontrado.")
-            if number.is_active:
-                assert_number_capacity(company, unit=unit, existing_number=number)
-            previous = str(number.business_unit_id or "")
-            number.business_unit = unit
-            number.save(update_fields=["business_unit"])
-            BusinessUnitEvent.objects.create(
-                company=company, business_unit=unit, actor=request.user,
-                kind="number_moved", details={"number_id": number.pk, "previous_unit_id": previous},
-            )
-        return Response({"number_id": number.pk, "business_unit_id": str(unit.pk)})
+        _company_for_request(request, company_id, "admin")
+        raise ValidationError({"detail": "Para outro segmento ou número, contrate uma nova empresa."})
 
 
 class DocumentShareView(APIView):

@@ -1,5 +1,7 @@
 # Unidades e números pagos
 
+> Histórico da decisão anterior. A regra vigente está em `specs/company-only-workspaces/spec.md`.
+
 ## Evidência e decisão
 O plano atual oferece uma unidade e um número. A tela permite criar unidade por um limite antigo e aponta para compra de outra empresa. O usuário definiu R$ 89,90 mensais por unidade adicional na empresa atual, incluindo uma vaga de WhatsApp, e R$ 29,90 mensais por número além da vaga da unidade.
 

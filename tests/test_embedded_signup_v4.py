@@ -54,6 +54,8 @@ def test_config_reports_only_missing_variable_names(client, tenant_data, setting
 @patch("saas.api.exchange_embedded_signup_code", return_value="test-token")
 def test_normal_signup_and_one_use_state(exchange, verify, subscribe, register, sync, client, tenant_data, settings):
     configure(settings)
+    tenant_data["number"].is_active = False
+    tenant_data["number"].save(update_fields=["is_active"])
     verify.return_value = fake_assets()
     client.force_login(tenant_data["user"])
     config_url, complete_url = urls(tenant_data["company"])
@@ -138,6 +140,8 @@ def test_waba_claim_is_tenant_isolated(exchange, verify, subscribe, client, tena
 @pytest.mark.parametrize("failure_stage", ["exchange", "verify"])
 def test_meta_failure_does_not_expose_token(failure_stage, client, tenant_data, settings):
     configure(settings)
+    tenant_data["number"].is_active = False
+    tenant_data["number"].save(update_fields=["is_active"])
     client.force_login(tenant_data["user"])
     config_url, complete_url = urls(tenant_data["company"])
     state = client.get(config_url).json()["state"]

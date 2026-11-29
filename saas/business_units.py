@@ -45,8 +45,6 @@ def resolve_unit(company, unit_id=None, *, require_explicit=False, active=True):
         if unit is None:
             raise ValidationError({"business_unit_id": "Unidade não encontrada nesta empresa."})
     else:
-        if require_explicit and BusinessUnit.objects.filter(company=company, is_active=True).count() > 1:
-            raise ValidationError({"business_unit_id": "Selecione a unidade de negócio."})
         unit = default_unit(company)
     if active and not unit.is_active:
         raise ValidationError({"business_unit_id": "A unidade está inativa."})

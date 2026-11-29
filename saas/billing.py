@@ -158,7 +158,13 @@ def assert_number_capacity(company, *, unit=None, existing_number=None):
         unit = BusinessUnit.objects.get(company=company, is_default=True)
     if unit.company_id != company.pk:
         raise ValidationError({"business_unit_id": "Unidade não encontrada nesta empresa."})
-    if existing_number is not None and existing_number.is_active and (existing_number.business_unit_id == unit.pk or existing_number.business_unit_id is None and unit.is_default):
+    if existing_number is not None and existing_number.is_active and existing_number.company_id == company.pk:
+        return
+    if not unit.is_default:
+        raise ValidationError({"detail": "Para outro segmento, contrate uma nova empresa."})
+    if WhatsAppNumber.objects.filter(company=company, is_active=True).exists():
+        raise ValidationError({"detail": "Para conectar outro número, contrate uma nova empresa."})
+    if company.billing_status == Company.BillingStatus.LEGACY:
         return
     capacity = unit_number_capacity(unit)
     if capacity is None:
@@ -167,4 +173,4 @@ def assert_number_capacity(company, *, unit=None, existing_number=None):
         Q(business_unit=unit) | (Q(business_unit__isnull=True) if unit.is_default else Q(pk__isnull=True)),
     ).count()
     if used >= capacity:
-        raise ValidationError({"detail": "O limite de números desta unidade foi atingido. Contrate uma vaga adicional para ela."})
+        raise ValidationError({"detail": "Para conectar outro número, contrate uma nova empresa."})

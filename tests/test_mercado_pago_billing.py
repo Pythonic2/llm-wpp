@@ -56,9 +56,8 @@ def signed_webhook(client, subscription_id, *, request_id="event-1", topic="subs
 def test_new_mp_plan_and_signup_are_pending_until_approved_payment(client, mp_settings):
     prices = client.get(reverse("api-public-prices")).json()
     assert prices == {
-        "first_company_price": "149.90", "extra_company_price": "89.90", "extra_unit_price": "89.90",
-        "extra_number_price": "29.90", "included_numbers": 1,
-        "included_business_units": 1, "provider_name": "Mercado Pago", "test_mode": True,
+        "first_company_price": "149.90", "extra_company_price": "89.90", "included_numbers": 1,
+        "provider_name": "Mercado Pago", "test_mode": True,
         "checkout_enabled": True,
     }
     calls = []
@@ -203,12 +202,12 @@ def test_mp_cancel_stops_renewal_and_preserves_paid_period(client, mp_settings):
     assert checkout.cancel_access_until > timezone.now()
 
 
-def test_mp_extra_company_and_number_use_new_prices_and_owner_scope(client, mp_settings):
+def test_mp_extra_company_includes_number_and_retires_single_resource_checkouts(client, mp_settings):
     user = get_user_model().objects.create_user("owner", password="test", email="owner@example.test")
     company = Company.objects.create(name="Original", slug=f"original-{uuid.uuid4().hex[:8]}")
     Membership.objects.create(user=user, company=company, role=Membership.Role.OWNER)
     client.force_login(user)
-    ids = iter(["2c938084726fca480172750000000011", "2c938084726fca480172750000000012"])
+    ids = iter(["2c938084726fca480172750000000011"])
     with patch.object(MercadoPagoClient, "request", side_effect=lambda method, path, **kw: {
         "id": next(ids), "init_point": "https://www.mercadopago.com.br/subscriptions/checkout",
     }) as provider:
@@ -220,26 +219,16 @@ def test_mp_extra_company_and_number_use_new_prices_and_owner_scope(client, mp_s
         assert checkout.amount == Decimal("89.90")
         assert checkout.company.plan.version == 3
         assert checkout.company.plan.included_whatsapp_numbers == 1
-        checkout.company.billing_status = Company.BillingStatus.ACTIVE
-        checkout.company.save(update_fields=["billing_status"])
-        checkout.status = BillingCheckout.Status.PAID
-        checkout.save(update_fields=["status"])
-        unit_id = str(checkout.company.business_units.get(is_default=True).pk)
-        number = client.post(reverse("api-billing-extra-number", args=[checkout.company_id]),
-                             json.dumps({"business_unit_id": unit_id}), content_type="application/json",
-                             HTTP_IDEMPOTENCY_KEY="number-1")
-        assert number.status_code == 201, number.json()
-        assert BillingCheckout.objects.get(pk=number.json()["id"]).amount == Decimal("29.90")
+        assert client.post(f"/api/v1/companies/{checkout.company_id}/billing/extra-number/", {}).status_code == 404
+        assert client.post(f"/api/v1/companies/{checkout.company_id}/billing/extra-unit/", {}).status_code == 404
         other = get_user_model().objects.create_user("other", password="test", email="other@example.test")
         client.force_login(other)
-        denied = client.post(reverse("api-billing-extra-number", args=[checkout.company_id]),
-                             json.dumps({"business_unit_id": unit_id}), content_type="application/json",
-                             HTTP_IDEMPOTENCY_KEY="number-2")
+        denied = client.post(reverse("api-billing-extra-company"), {"company_name": "Sem acesso"}, HTTP_IDEMPOTENCY_KEY="company-2")
         assert denied.status_code == 403
-        assert provider.call_count == 2
+        assert provider.call_count == 1
 
 
-def test_paid_unit_is_created_once_and_includes_its_own_number_slot(client, mp_settings):
+def test_historical_paid_unit_is_reconciled_once_without_new_sales(client, mp_settings):
     user = get_user_model().objects.create_user("unit-owner", password="test", email="unit-owner@example.test")
     company = Company.objects.create(name="Loja", slug=f"loja-{uuid.uuid4().hex[:8]}", billing_status=Company.BillingStatus.LEGACY)
     Membership.objects.create(user=user, company=company, role=Membership.Role.OWNER)
@@ -247,9 +236,6 @@ def test_paid_unit_is_created_once_and_includes_its_own_number_slot(client, mp_s
     checkout = None
 
     def provider(_self, method, path, *, json=None, params=None):
-        if method == "POST" and path == "/preapproval":
-            assert json["auto_recurring"]["transaction_amount"] == 89.90
-            return {"id": SUBSCRIPTION_ID, "init_point": "https://www.mercadopago.com.br/subscriptions/checkout"}
         if method == "GET" and path == f"/preapproval/{SUBSCRIPTION_ID}":
             return {"id": SUBSCRIPTION_ID, "external_reference": str(checkout.pk),
                     "payer_email": user.email, "status": "authorized",
@@ -263,11 +249,9 @@ def test_paid_unit_is_created_once_and_includes_its_own_number_slot(client, mp_s
         raise AssertionError((method, path))
 
     with patch.object(MercadoPagoClient, "request", provider):
-        response = client.post(reverse("api-billing-extra-unit", args=[company.pk]),
-                               json.dumps({"name": "Eventos", "billing_profile": {"full_name": "Titular"}}),
-                               content_type="application/json", HTTP_IDEMPOTENCY_KEY="unit-1")
-        assert response.status_code == 201, response.json()
-        checkout = BillingCheckout.objects.get(pk=response.json()["id"])
+        checkout = BillingCheckout.objects.create(user=user, company=company, kind=BillingCheckout.Kind.EXTRA_UNIT,
+            status=BillingCheckout.Status.PENDING, amount=Decimal("89.90"), unit_name="Eventos",
+            payment_environment="sandbox", mercado_pago_subscription_id=SUBSCRIPTION_ID)
         assert checkout.status == BillingCheckout.Status.PENDING
         assert company.business_units.count() == 1
         assert reconcile(SUBSCRIPTION_ID)
@@ -283,7 +267,7 @@ def test_paid_unit_is_created_once_and_includes_its_own_number_slot(client, mp_s
         assert unit_number_capacity(company.business_units.get(is_default=True)) == 1
 
 
-def test_extra_number_slot_stays_with_selected_unit(mp_settings):
+def test_historical_extra_slots_do_not_allow_new_numbers(mp_settings):
     from rest_framework.exceptions import ValidationError
     user = get_user_model().objects.create_user("slots-owner", password="test", email="slots-owner@example.test")
     company = Company.objects.create(name="Slots", slug=f"slots-{uuid.uuid4().hex[:8]}", billing_status=Company.BillingStatus.ACTIVE)
@@ -296,13 +280,15 @@ def test_extra_number_slot_stays_with_selected_unit(mp_settings):
                                    amount=Decimal("89.90"), payment_environment="sandbox")
     WhatsAppNumber.objects.create(company=company, business_unit=default, phone_number_id="slot-default",
                                   display_phone_number="+551100000001")
-    with pytest.raises(ValidationError, match="limite de números desta unidade"):
+    with pytest.raises(ValidationError, match="outro número"):
         assert_number_capacity(company, unit=default)
-    assert_number_capacity(company, unit=extra)
+    with pytest.raises(ValidationError, match="outro segmento"):
+        assert_number_capacity(company, unit=extra)
     BillingCheckout.objects.create(user=user, company=company, business_unit=default,
                                    kind=BillingCheckout.Kind.EXTRA_NUMBER, status=BillingCheckout.Status.PAID,
                                    amount=Decimal("29.90"), payment_environment="sandbox")
-    assert_number_capacity(company, unit=default)
+    with pytest.raises(ValidationError, match="outro número"):
+        assert_number_capacity(company, unit=default)
 
 
 def test_number_move_and_purchase_cannot_use_another_units_capacity(client, mp_settings):
@@ -327,8 +313,8 @@ def test_number_move_and_purchase_cannot_use_another_units_capacity(client, mp_s
     assert moved.status_code == 400
     number.refresh_from_db()
     assert number.business_unit_id == first.pk
-    foreign = client.post(reverse("api-billing-extra-number", args=[company.pk]),
+    foreign = client.post(f"/api/v1/companies/{company.pk}/billing/extra-number/",
                           json.dumps({"business_unit_id": str(other_company.business_units.get(is_default=True).pk)}),
                           content_type="application/json", HTTP_IDEMPOTENCY_KEY="foreign-unit")
-    assert foreign.status_code == 400
+    assert foreign.status_code == 404
     assert not BillingCheckout.objects.filter(request_key="foreign-unit").exists()

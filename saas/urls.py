@@ -48,7 +48,7 @@ from .team_invites import AcceptTeamInviteView
 from .staff_api import StaffCreateView, InitialPasswordView
 from .billing_api import (
     PublicSignupView, PublicCheckoutStatusView, ExtraCompanyCheckoutView,
-    ExtraNumberCheckoutView, ExtraUnitCheckoutView, BillingQuotaView, BillingProfileStatusView,
+    BillingQuotaView, BillingProfileStatusView,
     PublicVerifyEmailView, PublicResendEmailView, PublicPricesView,
     SubscriptionListView, SubscriptionCancelView,
 )
@@ -71,8 +71,6 @@ urlpatterns = [
     path("v1/billing/profile/status/", BillingProfileStatusView.as_view(), name="api-billing-profile-status"),
     path("v1/billing/subscriptions/", SubscriptionListView.as_view(), name="api-billing-subscriptions"),
     path("v1/billing/subscriptions/<uuid:checkout_id>/cancel/", SubscriptionCancelView.as_view(), name="api-billing-subscription-cancel"),
-    path("v1/companies/<uuid:company_id>/billing/extra-number/", ExtraNumberCheckoutView.as_view(), name="api-billing-extra-number"),
-    path("v1/companies/<uuid:company_id>/billing/extra-unit/", ExtraUnitCheckoutView.as_view(), name="api-billing-extra-unit"),
     path("v1/companies/<uuid:company_id>/billing/quota/", BillingQuotaView.as_view(), name="api-billing-quota"),
     path("v1/companies/<uuid:company_id>/units/", UnitListView.as_view(), name="api-units"),
     path("v1/companies/<uuid:company_id>/units/<uuid:unit_id>/", UnitDetailView.as_view(), name="api-unit"),
