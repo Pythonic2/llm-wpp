@@ -9,7 +9,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .api import _company_for_request
-from .business_units import create_unit, resolve_unit, set_unit_active, unit_capacity
+from .business_units import resolve_unit, set_unit_active, unit_capacity
+from .billing import assert_number_capacity
 from .models import BusinessUnit, BusinessUnitEvent, KnowledgeDocument, KnowledgeDocumentShare, WhatsAppNumber
 
 
@@ -40,22 +41,8 @@ class UnitListView(APIView):
                          "over_limit": units.count() > unit_capacity(company)})
 
     def post(self, request, company_id):
-        company, _ = _company_for_request(request, company_id, "admin")
-        name = str(request.data.get("name", "")).strip()[:160]
-        if not name:
-            raise ValidationError({"name": "Informe o nome da unidade."})
-        slug = slugify(name)[:70].strip("-")
-        if not slug:
-            raise ValidationError({"name": "Informe um nome válido."})
-        try:
-            unit = create_unit(
-                company, request.user, name=name, slug=slug,
-                trade_name=str(request.data.get("trade_name", "")).strip()[:160],
-                activity_description=str(request.data.get("activity_description", "")).strip()[:1000],
-            )
-        except IntegrityError as exc:
-            raise ValidationError({"name": "Já existe uma unidade com este nome."}) from exc
-        return Response(BusinessUnitSerializer(unit).data, status=status.HTTP_201_CREATED)
+        _company_for_request(request, company_id, "admin")
+        raise ValidationError({"detail": "Unidades adicionais são criadas após a confirmação do pagamento."})
 
 
 class UnitDetailView(APIView):
@@ -109,6 +96,8 @@ class NumberUnitView(APIView):
             number = WhatsAppNumber.objects.select_for_update().filter(company=company, pk=number_id).first()
             if number is None:
                 raise NotFound("Número não encontrado.")
+            if number.is_active:
+                assert_number_capacity(company, unit=unit, existing_number=number)
             previous = str(number.business_unit_id or "")
             number.business_unit = unit
             number.save(update_fields=["business_unit"])

@@ -7,13 +7,13 @@ from django.conf import settings
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
-from saas.models import BillingCheckout, BillingCustomer, BillingEvent, Company
+from saas.models import BillingCheckout, BillingCustomer, BillingEvent, Company, WhatsAppNumber
 
 
 @pytest.mark.django_db(transaction=True)
 def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
     before = ("saas", "0027_mercado_pago_checkout")
-    latest = ("saas", "0030_remove_old_billing_profile")
+    latest = ("saas", "0031_paid_business_units")
     executor = MigrationExecutor(connection)
     executor.migrate([before])
     historical = executor.loader.project_state([before]).apps
@@ -44,5 +44,26 @@ def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
         assert not BillingEvent.objects.filter(event_id="legacy-event-test").exists()
         assert BillingCustomer.objects.filter(user_id=user.pk).exists()
         assert Company.objects.get(pk=company.pk).plan.version == 3
+    finally:
+        MigrationExecutor(connection).migrate([latest])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_new_migration_links_existing_numbers_to_default_unit():
+    before = ("saas", "0030_remove_old_billing_profile")
+    latest = ("saas", "0031_paid_business_units")
+    executor = MigrationExecutor(connection)
+    executor.migrate([before])
+    historical = executor.loader.project_state([before]).apps
+    OldCompany = historical.get_model("saas", "Company")
+    OldNumber = historical.get_model("saas", "WhatsAppNumber")
+    OldUnit = historical.get_model("saas", "BusinessUnit")
+    company = OldCompany.objects.create(name="Vínculo", slug="vinculo-migration")
+    unit = OldUnit.objects.create(company=company, name="Geral", slug="geral", is_default=True)
+    number = OldNumber.objects.create(company=company, business_unit=None,
+                                    phone_number_id="migration-null-unit", display_phone_number="+551100000004")
+    try:
+        MigrationExecutor(connection).migrate([latest])
+        assert WhatsAppNumber.objects.get(pk=number.pk).business_unit_id == unit.pk
     finally:
         MigrationExecutor(connection).migrate([latest])

@@ -16,6 +16,8 @@ from django.utils import timezone
 
 from .models import BillingCheckout, BillingEvent, Company
 
+COMPANY_KINDS = {BillingCheckout.Kind.FIRST_COMPANY, BillingCheckout.Kind.EXTRA_COMPANY}
+
 
 class MercadoPagoError(Exception):
     def __init__(self, message="Não foi possível confirmar a operação no Mercado Pago.", *, definitive=False):
@@ -102,6 +104,7 @@ def provision(checkout):
         label = {
             BillingCheckout.Kind.FIRST_COMPANY: "Gest Tech - primeira empresa",
             BillingCheckout.Kind.EXTRA_COMPANY: "Gest Tech - empresa adicional",
+            BillingCheckout.Kind.EXTRA_UNIT: "Gest Tech - unidade adicional",
             BillingCheckout.Kind.EXTRA_NUMBER: "Gest Tech - numero adicional",
         }[checkout.kind]
         back_url = _back_url(checkout)
@@ -211,7 +214,7 @@ def reconcile(subscription_id, *, event_id=None, event_type="subscription_preapp
         if last_refunded and checkout.status == BillingCheckout.Status.PAID:
             checkout.status = BillingCheckout.Status.REVOKED
             checkout.cancel_access_until = None
-            if checkout.kind != BillingCheckout.Kind.EXTRA_NUMBER:
+            if checkout.kind in COMPANY_KINDS:
                 Company.objects.filter(pk=checkout.company_id).update(billing_status=Company.BillingStatus.SUSPENDED)
         elif paid and state == "authorized":
             paid_at, payment_id = paid
@@ -223,22 +226,27 @@ def reconcile(subscription_id, *, event_id=None, event_type="subscription_preapp
             if checkout.status in {BillingCheckout.Status.PENDING, BillingCheckout.Status.REVIEW}:
                 checkout.status = BillingCheckout.Status.PAID
                 checkout.paid_at = paid_at
-                if checkout.kind != BillingCheckout.Kind.EXTRA_NUMBER:
+                if checkout.kind in COMPANY_KINDS:
                     Company.objects.filter(pk=checkout.company_id).update(billing_status=Company.BillingStatus.ACTIVE)
                 if checkout.kind == BillingCheckout.Kind.FIRST_COMPANY and checkout.user.billing_customer.email_verified_at:
                     checkout.user.is_active = True
                     checkout.user.save(update_fields=["is_active"])
         elif state in {"canceled", "paused"} and checkout.status == BillingCheckout.Status.PAID:
             checkout.status = BillingCheckout.Status.REVOKED
-            if checkout.kind != BillingCheckout.Kind.EXTRA_NUMBER:
+            if checkout.kind in COMPANY_KINDS:
                 Company.objects.filter(pk=checkout.company_id).update(billing_status=Company.BillingStatus.SUSPENDED)
         elif not paid and checkout.status == BillingCheckout.Status.PAID:
             checkout.status = BillingCheckout.Status.REVOKED
-            if checkout.kind != BillingCheckout.Kind.EXTRA_NUMBER:
+            if checkout.kind in COMPANY_KINDS:
                 Company.objects.filter(pk=checkout.company_id).update(billing_status=Company.BillingStatus.SUSPENDED)
         elif state == "canceled" and checkout.status == BillingCheckout.Status.PENDING:
             checkout.status = BillingCheckout.Status.CANCELLED
         checkout.save(update_fields=["status", "paid_at", "last_payment_id", "last_due_date", "overdue_since", "cancel_access_until", "updated_at"])
+        if checkout.kind == BillingCheckout.Kind.EXTRA_UNIT and checkout.status == BillingCheckout.Status.PAID and not checkout.business_unit_id:
+            from django.utils.text import slugify
+            from .business_units import create_unit
+            slug = (slugify(checkout.unit_name)[:60].strip("-") or "unidade") + "-" + uuid.uuid4().hex[:8]
+            create_unit(checkout.company, checkout.user, name=checkout.unit_name, slug=slug, paid_checkout=checkout)
         if event_id:
             BillingEvent.objects.create(event_id=event_id, event_type=event_type[:80], checkout=checkout)
     return True

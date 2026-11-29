@@ -5,7 +5,7 @@ from django.conf import settings
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
-from .models import BillingCheckout, Company, WhatsAppNumber
+from .models import BillingCheckout, BusinessUnit, Company, WhatsAppNumber
 
 PAYMENT_GRACE = timedelta(days=7)
 
@@ -40,20 +40,46 @@ def provision_checkout(checkout):
     return provision(checkout)
 
 
-def number_capacity(company):
+def unit_number_capacity(unit):
+    """Slots are owned by a single unit; a lapsed subscription no longer counts."""
+    company = unit.company
     if company.billing_status == Company.BillingStatus.LEGACY:
-        return None  # Preserve existing tenants until they opt into self-service billing.
-    from .business_units import plan_for
-
-    included = plan_for(company).included_whatsapp_numbers
+        return None
+    included = 1 if unit.is_default else 0
+    if not unit.is_default:
+        included += BillingCheckout.objects.filter(
+            company=company, business_unit=unit, kind=BillingCheckout.Kind.EXTRA_UNIT,
+            status=BillingCheckout.Status.PAID,
+        ).filter(entitled_environment_q()).filter(
+            Q(overdue_since__isnull=True) | Q(overdue_since__gte=timezone.now() - PAYMENT_GRACE),
+        ).count()
+        included += BillingCheckout.objects.filter(
+            company=company, business_unit=unit, kind=BillingCheckout.Kind.EXTRA_UNIT,
+            cancel_confirmed_at__isnull=False, cancel_access_until__gt=timezone.now(),
+        ).filter(entitled_environment_q()).exclude(status=BillingCheckout.Status.PAID).count()
     paid_slots = BillingCheckout.objects.filter(
-        company=company, kind=BillingCheckout.Kind.EXTRA_NUMBER, status=BillingCheckout.Status.PAID,
+        company=company, business_unit=unit, kind=BillingCheckout.Kind.EXTRA_NUMBER,
+        status=BillingCheckout.Status.PAID,
     ).filter(entitled_environment_q()).filter(Q(overdue_since__isnull=True) | Q(overdue_since__gte=timezone.now() - PAYMENT_GRACE)).count()
     paid_slots += BillingCheckout.objects.filter(
-        company=company, kind=BillingCheckout.Kind.EXTRA_NUMBER,
+        company=company, business_unit=unit, kind=BillingCheckout.Kind.EXTRA_NUMBER,
         cancel_confirmed_at__isnull=False, cancel_access_until__gt=timezone.now(),
     ).filter(entitled_environment_q()).exclude(status=BillingCheckout.Status.PAID).count()
+    if unit.is_default:
+        # Existing checkouts created before the unit link are retained on the default unit.
+        paid_slots += BillingCheckout.objects.filter(
+            company=company, business_unit__isnull=True, kind=BillingCheckout.Kind.EXTRA_NUMBER,
+            status=BillingCheckout.Status.PAID,
+        ).filter(entitled_environment_q()).filter(
+            Q(overdue_since__isnull=True) | Q(overdue_since__gte=timezone.now() - PAYMENT_GRACE),
+        ).count()
     return included + paid_slots
+
+
+def number_capacity(company):
+    if company.billing_status == Company.BillingStatus.LEGACY:
+        return None
+    return sum(unit_number_capacity(unit) or 0 for unit in BusinessUnit.objects.filter(company=company))
 
 
 def trial_available(company, *, now=None):
@@ -66,10 +92,15 @@ def number_billing_available(number):
     company = number.company
     if not number.is_active or not company_billing_available(company):
         return False
-    capacity = number_capacity(company)
+    unit = number.business_unit or BusinessUnit.objects.get(company=company, is_default=True)
+    if not unit.is_active:
+        return False
+    capacity = unit_number_capacity(unit)
     if capacity is None:
         return True
-    eligible_ids = WhatsAppNumber.objects.filter(company=company, is_active=True).order_by(
+    eligible_ids = WhatsAppNumber.objects.filter(company=company, is_active=True).filter(
+        Q(business_unit=unit) | (Q(business_unit__isnull=True) if unit.is_default else Q(pk__isnull=True)),
+    ).order_by(
         "created_at", "pk",
     ).values_list("pk", flat=True)[:capacity]
     return number.pk in eligible_ids
@@ -120,14 +151,20 @@ def cancel_subscription_at_period_end(checkout):
     return cancel(checkout)
 
 
-def assert_number_capacity(company, *, existing_number=None):
+def assert_number_capacity(company, *, unit=None, existing_number=None):
     if not company_billing_available(company):
         raise ValidationError({"detail": "A assinatura desta empresa não está ativa."})
-    if existing_number is not None and existing_number.is_active:
+    if unit is None:
+        unit = BusinessUnit.objects.get(company=company, is_default=True)
+    if unit.company_id != company.pk:
+        raise ValidationError({"business_unit_id": "Unidade não encontrada nesta empresa."})
+    if existing_number is not None and existing_number.is_active and (existing_number.business_unit_id == unit.pk or existing_number.business_unit_id is None and unit.is_default):
         return
-    capacity = number_capacity(company)
+    capacity = unit_number_capacity(unit)
     if capacity is None:
         return
-    used = WhatsAppNumber.objects.filter(company=company, is_active=True).count()
+    used = WhatsAppNumber.objects.filter(company=company, is_active=True).filter(
+        Q(business_unit=unit) | (Q(business_unit__isnull=True) if unit.is_default else Q(pk__isnull=True)),
+    ).count()
     if used >= capacity:
-        raise ValidationError({"detail": "O limite de números desta empresa foi atingido. Contrate uma vaga adicional."})
+        raise ValidationError({"detail": "O limite de números desta unidade foi atingido. Contrate uma vaga adicional para ela."})

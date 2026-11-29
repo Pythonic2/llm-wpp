@@ -1,6 +1,6 @@
 # Deploy automático Gest Tech no Raspberry Pi
 
-Host: `pi@192.168.0.5`. Stacks: `saas` (backend, worker, scheduler) e `front-saas` (frontend). Os workflows em `main` constroem imagens ARM64 no GHCR. A publicação usa digests fixos.
+Host: `pi@192.168.0.3`. Stacks: `saas` (backend, worker, scheduler) e `front-saas` (frontend). Os workflows em `main` constroem imagens ARM64 no GHCR. A publicação usa digests fixos.
 
 ## Gates obrigatórios
 

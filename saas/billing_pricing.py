@@ -6,9 +6,10 @@ from .models import BillingCheckout, PlanPriceRevision
 PRICE_FIELD_BY_KIND = {
     BillingCheckout.Kind.FIRST_COMPANY: "first_company_monthly_price",
     BillingCheckout.Kind.EXTRA_COMPANY: "extra_company_monthly_price",
+    BillingCheckout.Kind.EXTRA_UNIT: "extra_company_monthly_price",
     BillingCheckout.Kind.EXTRA_NUMBER: "additional_whatsapp_monthly_price",
 }
-PRICE_FIELDS = tuple(PRICE_FIELD_BY_KIND.values())
+PRICE_FIELDS = tuple(dict.fromkeys(PRICE_FIELD_BY_KIND.values()))
 
 
 def plan_prices(plan):

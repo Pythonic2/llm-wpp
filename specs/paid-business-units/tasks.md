@@ -1,0 +1,5 @@
+- [x] Cobrança e conciliação idempotente por unidade
+- [x] Capacidade e vínculo por unidade no servidor
+- [x] Fluxo e textos da interface
+- [x] Tour ampliado
+- [x] Testes e revisão de segurança

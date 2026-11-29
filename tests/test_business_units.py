@@ -15,15 +15,23 @@ from django.urls import reverse
 from django.utils import timezone
 
 from saas.billing import number_capacity
-from saas.business_units import create_unit, default_unit
+from saas.business_units import create_unit as create_paid_unit, default_unit
 from saas.models import (
-    BusinessUnit, CatalogItem, Company, Conversation, KnowledgeBase, KnowledgeChunk,
+    BillingCheckout, BusinessUnit, CatalogItem, Company, Conversation, KnowledgeBase, KnowledgeChunk,
     KnowledgeDocument, KnowledgeDocumentShare, MediaAsset, Membership, Order, PlanVersion, Sale, WhatsAppNumber,
 )
 from saas.services import answer_with_rag, authorized_chunks, authorized_media
 
 
 pytestmark = pytest.mark.django_db
+
+
+def create_unit(company, actor, *, name, slug):
+    """Give older unit isolation scenarios a confirmed unit entitlement."""
+    checkout = BillingCheckout.objects.create(user=actor, company=company,
+        kind=BillingCheckout.Kind.EXTRA_UNIT, status=BillingCheckout.Status.PAID,
+        amount=Decimal("89.90"), unit_name=name, payment_environment="sandbox")
+    return create_paid_unit(company, actor, name=name, slug=slug, paid_checkout=checkout)
 
 
 @pytest.fixture(autouse=True)
@@ -57,14 +65,14 @@ def test_new_company_gets_default_unit_and_versioned_plan():
     assert company.plan.additional_whatsapp_monthly_price == Decimal("29.90")
 
 
-def test_unit_limit_counts_inactive(tenant_data):
+def test_unit_creation_requires_payment_even_when_inactive(tenant_data):
     company = tenant_data["company"]
     other = create_unit(company, tenant_data["user"], name="Eventos", slug="eventos")
     other.is_active = False
     other.save(update_fields=["is_active"])
     from rest_framework.exceptions import ValidationError
-    with pytest.raises(ValidationError, match="limite"):
-        create_unit(company, tenant_data["user"], name="Terceira", slug="terceira")
+    with pytest.raises(ValidationError, match="Contrate"):
+        create_paid_unit(company, tenant_data["user"], name="Terceira", slug="terceira")
     assert company.business_units.count() == 2
 
 
@@ -73,13 +81,16 @@ def test_concurrent_unit_creation_cannot_exceed_plan(tenant_data):
     if connection.vendor != "postgresql":
         pytest.skip("O bloqueio concorrente exige PostgreSQL.")
     company, actor = tenant_data["company"], tenant_data["user"]
+    checkout = BillingCheckout.objects.create(user=actor, company=company,
+        kind=BillingCheckout.Kind.EXTRA_UNIT, status=BillingCheckout.Status.PAID,
+        amount=Decimal("89.90"), unit_name="Eventos", payment_environment="sandbox")
     barrier = Barrier(2)
 
     def create(name):
         close_old_connections()
         barrier.wait()
         try:
-            create_unit(company, actor, name=name, slug=name.lower())
+            create_paid_unit(company, actor, name=name, slug=name.lower(), paid_checkout=checkout)
             return True
         except Exception as exc:
             from rest_framework.exceptions import ValidationError
@@ -99,8 +110,8 @@ def test_unit_api_is_company_scoped_and_requires_admin(client, tenant_data):
     company = tenant_data["company"]
     client.force_login(tenant_data["user"])
     response = post_json(client, reverse("api-units", args=[company.pk]), {"name": "Eventos"})
-    assert response.status_code == 201, response.content
-    unit_id = response.json()["id"]
+    assert response.status_code == 400, response.content
+    unit_id = str(create_unit(company, tenant_data["user"], name="Eventos", slug="eventos").pk)
     assert post_json(client, reverse("api-units", args=[company.pk]), {"name": "Outra"}).status_code == 400
     assert client.get(reverse("api-units", args=[tenant_data["company_b"].pk])).status_code == 404
     patch = client.patch(reverse("api-unit", args=[company.pk, unit_id]), json.dumps({"is_active": False}), content_type="application/json")

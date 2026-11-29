@@ -809,6 +809,7 @@ class BillingCheckout(models.Model):
     class Kind(models.TextChoices):
         FIRST_COMPANY = "first_company", "Primeira empresa"
         EXTRA_COMPANY = "extra_company", "Empresa adicional"
+        EXTRA_UNIT = "extra_unit", "Unidade adicional"
         EXTRA_NUMBER = "extra_number", "Número adicional"
 
     class Status(models.TextChoices):
@@ -822,6 +823,8 @@ class BillingCheckout(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="billing_checkouts")
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="billing_checkouts")
+    business_unit = models.ForeignKey(BusinessUnit, null=True, blank=True, on_delete=models.RESTRICT, related_name="billing_checkouts")
+    unit_name = models.CharField(max_length=160, blank=True)
     kind = models.CharField(max_length=16, choices=Kind.choices)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
     amount = models.DecimalField(max_digits=8, decimal_places=2)

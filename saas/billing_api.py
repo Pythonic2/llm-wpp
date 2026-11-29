@@ -23,11 +23,11 @@ from rest_framework.views import APIView
 
 from .billing import (
     BillingProviderError, accessible_companies, active_environment, checkout_link,
-    company_billing_available, number_capacity, provision_checkout, cancel_subscription_at_period_end,
+    company_billing_available, number_capacity, unit_number_capacity, provision_checkout, cancel_subscription_at_period_end,
 )
 from .billing_email import confirm_email, queue_verification_email
 from .business_units import plan_for, unit_capacity
-from .models import BillingCheckout, BillingCustomer, Company, Membership, PlanVersion, WhatsAppNumber
+from .models import BillingCheckout, BillingCustomer, BusinessUnit, Company, Membership, PlanVersion, WhatsAppNumber
 from .mercado_pago import MercadoPagoClient, MercadoPagoError, reconcile as reconcile_mercado_pago, verify_signature
 
 User = get_user_model()
@@ -43,11 +43,13 @@ class PublicPricesView(APIView):
         response = Response({
             "first_company_price": str(plan.first_company_monthly_price),
             "extra_company_price": str(plan.extra_company_monthly_price),
+            "extra_unit_price": str(plan.extra_company_monthly_price),
             "extra_number_price": str(plan.additional_whatsapp_monthly_price),
             "included_numbers": plan.included_whatsapp_numbers,
             "included_business_units": plan.included_business_units,
             "provider_name": "Mercado Pago",
             "test_mode": active_environment() == "sandbox",
+            "checkout_enabled": not _public_test_blocked(),
         })
         response["Cache-Control"] = "no-store"
         return response
@@ -83,6 +85,13 @@ class MercadoPagoExtraCompanyInput(serializers.Serializer):
 
 
 class MercadoPagoExtraNumberInput(serializers.Serializer):
+    business_unit_id = serializers.UUIDField()
+    billing_profile = MercadoPagoProfileInput(required=False)
+    billing_email = serializers.EmailField(max_length=254, required=False)
+
+
+class MercadoPagoExtraUnitInput(serializers.Serializer):
+    name = serializers.CharField(max_length=160)
     billing_profile = MercadoPagoProfileInput(required=False)
     billing_email = serializers.EmailField(max_length=254, required=False)
 
@@ -283,7 +292,7 @@ def _existing_request(user, request_key, request_hash):
     return checkout
 
 
-def _recover_pending_checkout(user, *, kind, request_key, request_hash, company_name=None, company_id=None):
+def _recover_pending_checkout(user, *, kind, request_key, request_hash, company_name=None, company_id=None, unit_name=None, business_unit_id=None):
     """Reuse a checkout whose provider creation was definitively rejected."""
     query = BillingCheckout.objects.select_for_update().filter(
         user=user, kind=kind, status=BillingCheckout.Status.PENDING,
@@ -294,6 +303,10 @@ def _recover_pending_checkout(user, *, kind, request_key, request_hash, company_
         query = query.filter(company__name=company_name)
     if company_id is not None:
         query = query.filter(company_id=company_id)
+    if unit_name is not None:
+        query = query.filter(unit_name=unit_name)
+    if business_unit_id is not None:
+        query = query.filter(business_unit_id=business_unit_id)
     with transaction.atomic():
         checkout = query.order_by("-created_at").first()
         if checkout is None:
@@ -370,6 +383,9 @@ class ExtraNumberCheckoutView(APIView):
             raise ValidationError({"detail": "Ative a assinatura da empresa primeiro."})
         serializer = MercadoPagoExtraNumberInput(data=request.data)
         serializer.is_valid(raise_exception=True)
+        unit = BusinessUnit.objects.filter(company=company, pk=serializer.validated_data["business_unit_id"], is_active=True).first()
+        if unit is None:
+            raise ValidationError({"business_unit_id": "Unidade ativa não encontrada nesta empresa."})
         request_key = _request_key(request)
         request_hash = hashlib.sha256(json.dumps(request.data, sort_keys=True, default=str).encode()).hexdigest()
         existing = _existing_request(request.user, request_key, request_hash)
@@ -377,7 +393,7 @@ class ExtraNumberCheckoutView(APIView):
             return _existing_checkout_response(existing)
         pending = _recover_pending_checkout(
             request.user, kind=BillingCheckout.Kind.EXTRA_NUMBER,
-            request_key=request_key, request_hash=request_hash, company_id=company_id,
+            request_key=request_key, request_hash=request_hash, company_id=company_id, business_unit_id=unit.pk,
         )
         if pending:
             return _provision_response(pending)
@@ -387,8 +403,57 @@ class ExtraNumberCheckoutView(APIView):
                 _profile_for_user(request.user, serializer.validated_data.get("billing_profile"))
                 checkout = BillingCheckout.objects.create(
                     user=request.user, company=company, kind=BillingCheckout.Kind.EXTRA_NUMBER,
+                    business_unit=unit,
                     amount=plan_for(company).additional_whatsapp_monthly_price, request_key=request_key, request_hash=request_hash,
                     payment_environment=active_environment(),
+                )
+        except IntegrityError:
+            existing = _existing_request(request.user, request_key, request_hash)
+            if existing:
+                return _existing_checkout_response(existing)
+            raise ValidationError({"detail": "Compra já em andamento. Atualize a página."})
+        return _provision_response(checkout)
+
+
+class ExtraUnitCheckoutView(APIView):
+    permission_classes = (IsAuthenticated,)
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = "billing_purchase"
+
+    def post(self, request, company_id):
+        if _public_test_blocked():
+            return Response({"detail": "Cobrança de teste indisponível neste ambiente público."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        membership = Membership.objects.filter(user=request.user, company_id=company_id, role=Membership.Role.OWNER).select_related("company").first()
+        if membership is None and not request.user.is_superuser:
+            raise PermissionDenied("Somente o proprietário desta empresa pode contratar unidades.")
+        company = membership.company if membership else Company.objects.get(pk=company_id)
+        if not company_billing_available(company):
+            raise ValidationError({"detail": "Ative a assinatura da empresa primeiro."})
+        serializer = MercadoPagoExtraUnitInput(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        values = serializer.validated_data
+        name = values["name"].strip()
+        from django.utils.text import slugify
+        if not slugify(name):
+            raise ValidationError({"name": "Informe um nome válido."})
+        request_key = _request_key(request)
+        request_hash = hashlib.sha256(json.dumps(request.data, sort_keys=True, default=str).encode()).hexdigest()
+        existing = _existing_request(request.user, request_key, request_hash)
+        if existing:
+            return _existing_checkout_response(existing)
+        pending = _recover_pending_checkout(request.user, kind=BillingCheckout.Kind.EXTRA_UNIT,
+                                            request_key=request_key, request_hash=request_hash,
+                                            company_id=company_id, unit_name=name)
+        if pending:
+            return _provision_response(pending)
+        try:
+            with transaction.atomic():
+                _set_billing_email(request.user, values.get("billing_email"))
+                _profile_for_user(request.user, values.get("billing_profile"))
+                checkout = BillingCheckout.objects.create(
+                    user=request.user, company=company, kind=BillingCheckout.Kind.EXTRA_UNIT,
+                    unit_name=name, amount=plan_for(company).extra_company_monthly_price,
+                    request_key=request_key, request_hash=request_hash, payment_environment=active_environment(),
                 )
         except IntegrityError:
             existing = _existing_request(request.user, request_key, request_hash)
@@ -412,11 +477,16 @@ class BillingQuotaView(APIView):
         return Response({
             "company_status": company.billing_status, "included_numbers": plan.included_whatsapp_numbers,
             "included_business_units": unit_capacity(company),
+            "extra_unit_price": str(plan.extra_company_monthly_price),
             "used_business_units": company.business_units.count(),
             "business_units_over_limit": company.business_units.count() > unit_capacity(company),
             "access_active": company_billing_available(company),
             "paid_extra_numbers": max(0, capacity - plan.included_whatsapp_numbers) if capacity is not None else 0,
             "number_capacity": capacity, "active_numbers": used,
+            "unit_numbers": [{"unit_id": str(unit.pk), "unit_name": unit.name,
+                              "capacity": unit_number_capacity(unit),
+                              "used": unit.whatsapp_numbers.filter(is_active=True).count()}
+                             for unit in company.business_units.all()],
             "numbers_over_limit": capacity is not None and used > capacity,
             "first_company_price": str(plan.first_company_monthly_price), "extra_company_price": str(plan.extra_company_monthly_price),
             "extra_number_price": str(plan.additional_whatsapp_monthly_price),
@@ -432,7 +502,7 @@ class SubscriptionListView(APIView):
         checkouts = BillingCheckout.objects.filter(
             company_id__in=owned,
             kind__in=[BillingCheckout.Kind.FIRST_COMPANY, BillingCheckout.Kind.EXTRA_COMPANY,
-                     BillingCheckout.Kind.EXTRA_NUMBER],
+                     BillingCheckout.Kind.EXTRA_UNIT, BillingCheckout.Kind.EXTRA_NUMBER],
             status__in=[BillingCheckout.Status.PAID, BillingCheckout.Status.REVOKED],
         ).select_related("company").order_by("-created_at")
         return Response([{

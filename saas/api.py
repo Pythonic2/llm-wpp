@@ -605,9 +605,9 @@ class WhatsAppNumberListView(CompanyModelListCreateView):
         _company_for_request(request, company_id, "admin")
         with transaction.atomic():
             company = Company.objects.select_for_update().get(pk=company_id)
-            if request.data.get("is_active", True):
-                assert_number_capacity(company)
             unit = resolve_unit(company, request.data.get("business_unit_id"))
+            if request.data.get("is_active", True):
+                assert_number_capacity(company, unit=unit)
             serializer = self.serializer_class(data=request.data)
             serializer.is_valid(raise_exception=True)
             serializer.save(company=company, business_unit=unit)
@@ -625,7 +625,8 @@ class WhatsAppNumberDetailView(CompanyModelDetailView):
             company = Company.objects.select_for_update().get(pk=company_id)
             number = WhatsAppNumber.objects.select_for_update().filter(company=company, pk=object_id).first()
             if number and request.data.get("is_active") is True:
-                assert_number_capacity(company, existing_number=number)
+                unit = resolve_unit(company, request.data.get("business_unit_id") or number.business_unit_id)
+                assert_number_capacity(company, unit=unit, existing_number=number)
             return super().patch(request, company_id, object_id)
 
     def delete(self, request, company_id, object_id):
@@ -674,7 +675,7 @@ class EmbeddedSignupCompleteView(APIView):
         waba_id = str(request.data.get("waba_id", "")).strip()
         phone_number_id = str(request.data.get("phone_number_id", "")).strip()
         existing_hint = WhatsAppNumber.objects.filter(company=company, phone_number_id=phone_number_id).first() if phone_number_id else None
-        assert_number_capacity(company, existing_number=existing_hint)
+        assert_number_capacity(company, unit=unit, existing_number=existing_hint)
         event = str(request.data.get("event", "")).strip()
         coexistence = event == "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING"
         if event not in {"FINISH", "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING"}:
@@ -721,7 +722,7 @@ class EmbeddedSignupCompleteView(APIView):
             with transaction.atomic():
                 company = Company.objects.select_for_update().get(pk=company.pk)
                 existing_for_capacity = WhatsAppNumber.objects.filter(phone_number_id=phone_number_id, company=company).first()
-                assert_number_capacity(company, existing_number=existing_for_capacity)
+                assert_number_capacity(company, unit=unit, existing_number=existing_for_capacity)
                 account_record, _ = WhatsAppBusinessAccount.objects.get_or_create(
                     business_account_id=waba_id,
                     defaults={"company": company, "name": str(account.get("name", ""))[:160]},
