@@ -13,12 +13,23 @@ from saas.models import BillingCheckout, BillingCustomer, BillingEvent, Company,
 @pytest.mark.django_db(transaction=True)
 def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
     before = ("saas", "0027_mercado_pago_checkout")
-    latest = ("saas", "0031_paid_business_units")
+    latest = ("saas", "0032_legacy_number_allowance")
     executor = MigrationExecutor(connection)
     executor.migrate([before])
     historical = executor.loader.project_state([before]).apps
     User = historical.get_model(*settings.AUTH_USER_MODEL.split("."))
     Plan = historical.get_model("saas", "PlanVersion")
+    for version, first_price, extra_price, number_price, included in (
+        (2, "249.90", "199.90", "49.90", 2),
+        (3, "149.90", "89.90", "29.90", 1),
+    ):
+        Plan.objects.get_or_create(code="basic", version=version, defaults={
+            "name": "Básico", "included_business_units": included,
+            "included_whatsapp_numbers": included,
+            "first_company_monthly_price": Decimal(first_price),
+            "extra_company_monthly_price": Decimal(extra_price),
+            "additional_whatsapp_monthly_price": Decimal(number_price),
+        })
     OldCompany = historical.get_model("saas", "Company")
     Customer = historical.get_model("saas", "BillingCustomer")
     Checkout = historical.get_model("saas", "BillingCheckout")
@@ -51,7 +62,7 @@ def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
 @pytest.mark.django_db(transaction=True)
 def test_new_migration_links_existing_numbers_to_default_unit():
     before = ("saas", "0030_remove_old_billing_profile")
-    latest = ("saas", "0031_paid_business_units")
+    latest = ("saas", "0032_legacy_number_allowance")
     executor = MigrationExecutor(connection)
     executor.migrate([before])
     historical = executor.loader.project_state([before]).apps

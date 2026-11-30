@@ -8,6 +8,22 @@
 - O Django Admin permite que staff com permissão `delete_company` e papel ADMIN/OWNER na empresa exclua essa empresa com seus dados dependentes. Uma assinatura externa ainda pendente, em revisão ou paga bloqueia a exclusão até cancelamento ou conciliação. Exclusão em lote continua desabilitada.
 - Credenciais ficam em ambiente privado. Nenhum cartão é armazenado no CRM. O acesso só é liberado após pagamento aprovado consultado na API e confirmação do e-mail.
 
+## Ajuste de 30/11/2026: número adicional na mesma empresa
+
+- O proprietário pode contratar quantos números adicionais precisar na empresa atual por R$ 29,90/mês cada. O botão da tela WhatsApp abre uma oferta própria; ele não cria outra empresa nem outro segmento.
+- Cada compra gera uma assinatura mensal independente, vinculada à empresa e à unidade padrão. Checkout pendente, retorno do navegador e webhook sem pagamento aprovado não aumentam a capacidade. A vaga é liberada após conciliação de pagamento aprovado no Mercado Pago; cancelamento ou inadimplência encerram a vaga conforme a regra de acesso pago vigente.
+- Cadastro manual, integração Meta, reativação e envio por um número continuam verificando a capacidade no servidor. Uma vaga paga permite exatamente mais um número ativo. Proprietário de outra empresa não pode comprar vaga nesta empresa; repetição da mesma chave não cria assinatura duplicada.
+- Empresas legadas preservam a capacidade dos números já cadastrados em cada unidade, inclusive inativos, fixada por migração aditiva. Depois disso, novas vagas exigem pagamento. Unidades históricas permanecem consultáveis, mas a contratação de outro segmento continua sendo uma nova empresa.
+- O frontend consulta os preços pela API e mostra R$ 29,90 antes do checkout. O login e perfil de cobrança devem responder sem erro 500 antes da publicação.
+
+| ID | Cenário | Verificação |
+| --- | --- | --- |
+| N1 | Proprietário compra número extra na empresa atual, R$ 29,90/mês. | API e interface. |
+| N2 | Checkout pendente não libera número; pagamento aprovado libera uma vaga. | Teste de assinatura e capacidade. |
+| N3 | Repetição e acesso cruzado não criam compra indevida. | Teste de idempotência e autorização. |
+| N4 | Legado preserva números cadastrados; novos números precisam de vaga paga. | Migração e teste de regressão. |
+| N5 | Login, perfil, webhook e preço público funcionam após deploy. | HTTP e saúde da stack. |
+
 ## Critérios de aceitação e matriz de testes
 
 | ID | Cenário | Verificação |

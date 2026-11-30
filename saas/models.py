@@ -88,6 +88,7 @@ class BusinessUnit(models.Model):
     activity_description = models.TextField(max_length=1000, blank=True)
     is_default = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
+    legacy_number_allowance = models.PositiveIntegerField(default=0)
     ai_instructions = models.TextField(blank=True, max_length=8000)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

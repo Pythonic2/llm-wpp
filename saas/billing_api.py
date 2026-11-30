@@ -11,7 +11,9 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.http import JsonResponse
+from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt, csrf_protect
 from rest_framework import serializers, status
@@ -22,12 +24,13 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from .billing import (
-    BillingProviderError, accessible_companies, active_environment, checkout_link,
+    PAYMENT_GRACE, BillingProviderError, accessible_companies, active_environment, checkout_link,
     company_billing_available, number_capacity, unit_number_capacity, provision_checkout, cancel_subscription_at_period_end,
+    entitled_environment_q,
 )
 from .billing_email import confirm_email, queue_verification_email
 from .business_units import plan_for, unit_capacity
-from .models import BillingCheckout, BillingCustomer, Company, Membership, PlanVersion, WhatsAppNumber
+from .models import BillingCheckout, BillingCustomer, BusinessUnit, Company, Membership, PlanVersion, WhatsAppNumber
 from .mercado_pago import MercadoPagoClient, MercadoPagoError, reconcile as reconcile_mercado_pago, verify_signature
 
 User = get_user_model()
@@ -43,6 +46,7 @@ class PublicPricesView(APIView):
         response = Response({
             "first_company_price": str(plan.first_company_monthly_price),
             "extra_company_price": str(plan.extra_company_monthly_price),
+            "extra_number_price": str(plan.additional_whatsapp_monthly_price),
             "included_numbers": plan.included_whatsapp_numbers,
             "provider_name": "Mercado Pago",
             "test_mode": active_environment() == "sandbox",
@@ -79,6 +83,16 @@ class MercadoPagoExtraCompanyInput(serializers.Serializer):
     company_name = serializers.CharField(max_length=160)
     billing_profile = MercadoPagoProfileInput(required=False)
     billing_email = serializers.EmailField(max_length=254, required=False)
+
+
+class MercadoPagoExtraNumberInput(serializers.Serializer):
+    billing_profile = MercadoPagoProfileInput(required=False)
+    billing_email = serializers.EmailField(max_length=254, required=False)
+
+    def validate(self, attrs):
+        if set(self.initial_data) - set(self.fields):
+            raise serializers.ValidationError({"detail": "Campo não permitido nesta compra."})
+        return attrs
 
 
 def _new_company(name):
@@ -344,6 +358,77 @@ class ExtraCompanyCheckoutView(APIView):
         return _provision_response(checkout)
 
 
+class ExtraNumberCheckoutView(APIView):
+    permission_classes = (IsAuthenticated,)
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = "billing_purchase"
+
+    def post(self, request, company_id):
+        if _public_test_blocked():
+            return Response({"detail": "Cobrança de teste indisponível neste ambiente público."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        membership = Membership.objects.filter(
+            user=request.user, company_id=company_id, role=Membership.Role.OWNER,
+            company__archived_at__isnull=True,
+        ).select_related("company").first()
+        if membership is None:
+            raise PermissionDenied("Somente o proprietário desta empresa pode contratar números.")
+        if not company_billing_available(membership.company):
+            raise ValidationError({"detail": "A assinatura desta empresa não está ativa."})
+        serializer = MercadoPagoExtraNumberInput(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        values = serializer.validated_data
+        request_key = _request_key(request)
+        request_hash = hashlib.sha256(json.dumps({
+            "company_id": str(company_id), "data": request.data,
+        }, sort_keys=True, default=str).encode()).hexdigest()
+
+        def check_existing():
+            checkout = _existing_request(request.user, request_key, request_hash)
+            if checkout and (checkout.company_id != company_id or checkout.kind != BillingCheckout.Kind.EXTRA_NUMBER):
+                raise ValidationError({"Idempotency-Key": "Chave já usada para outra compra."})
+            return checkout
+
+        existing = check_existing()
+        if existing:
+            return _existing_checkout_response(existing)
+        try:
+            with transaction.atomic():
+                company = Company.objects.select_for_update().get(pk=company_id)
+                if not company_billing_available(company):
+                    raise ValidationError({"detail": "A assinatura desta empresa não está ativa."})
+                unit = BusinessUnit.objects.get(company=company, is_default=True)
+                existing = check_existing()
+                if existing:
+                    checkout = existing
+                else:
+                    pending = _recover_pending_checkout(
+                        request.user, kind=BillingCheckout.Kind.EXTRA_NUMBER,
+                        request_key=request_key, request_hash=request_hash,
+                        company_id=company_id, business_unit_id=unit.pk,
+                    )
+                    if pending:
+                        checkout = pending
+                    else:
+                        _set_billing_email(request.user, values.get("billing_email"))
+                        _profile_for_user(request.user, values.get("billing_profile"))
+                        plan = PlanVersion.objects.get(code="basic", version=3)
+                        checkout = BillingCheckout.objects.create(
+                            user=request.user, company=company, business_unit=unit,
+                            kind=BillingCheckout.Kind.EXTRA_NUMBER,
+                            amount=plan.additional_whatsapp_monthly_price,
+                            request_key=request_key, request_hash=request_hash,
+                            payment_environment=active_environment(),
+                        )
+        except IntegrityError:
+            existing = check_existing()
+            if existing:
+                return _existing_checkout_response(existing)
+            raise ValidationError({"detail": "Compra já em andamento. Tente novamente."}) from None
+        if existing:
+            return _existing_checkout_response(checkout)
+        return _provision_response(checkout)
+
+
 class BillingProfileStatusView(APIView):
     permission_classes = (IsAuthenticated,)
 
@@ -363,21 +448,35 @@ class BillingQuotaView(APIView):
         plan = plan_for(company)
         capacity = number_capacity(company)
         used = WhatsAppNumber.objects.filter(company=company, is_active=True).count()
+        default_unit = company.business_units.get(is_default=True)
+        default_used = WhatsAppNumber.objects.filter(company=company).filter(
+            Q(business_unit=default_unit) | Q(business_unit__isnull=True),
+        ).count()
+        paid_extra_numbers = BillingCheckout.objects.filter(
+            company=company, kind=BillingCheckout.Kind.EXTRA_NUMBER,
+        ).filter(entitled_environment_q()).filter(
+            Q(status=BillingCheckout.Status.PAID, overdue_since__isnull=True)
+            | Q(status=BillingCheckout.Status.PAID, overdue_since__gte=timezone.now() - PAYMENT_GRACE)
+            | Q(cancel_confirmed_at__isnull=False, cancel_access_until__gt=timezone.now()),
+        ).count()
         return Response({
             "company_status": company.billing_status, "included_numbers": plan.included_whatsapp_numbers,
             "included_business_units": unit_capacity(company),
             "used_business_units": company.business_units.count(),
             "business_units_over_limit": company.business_units.count() > unit_capacity(company),
             "access_active": company_billing_available(company),
-            "paid_extra_numbers": max(0, capacity - plan.included_whatsapp_numbers) if capacity is not None else 0,
+            "paid_extra_numbers": paid_extra_numbers,
             "number_capacity": capacity, "active_numbers": used,
+            "registered_numbers": WhatsAppNumber.objects.filter(company=company).count(),
+            "can_add_number": company_billing_available(company) and default_used < unit_number_capacity(default_unit),
             "unit_numbers": [{"unit_id": str(unit.pk), "unit_name": unit.name,
                               "capacity": unit_number_capacity(unit),
                               "used": unit.whatsapp_numbers.filter(is_active=True).count()}
                              for unit in company.business_units.all()],
-            "numbers_over_limit": capacity is not None and used > capacity,
+            "numbers_over_limit": WhatsAppNumber.objects.filter(company=company).count() > capacity,
             "first_company_price": str(plan.first_company_monthly_price), "extra_company_price": str(plan.extra_company_monthly_price),
-            "can_purchase": bool(request.user.is_superuser or membership and membership.role == Membership.Role.OWNER),
+            "extra_number_price": str(PlanVersion.objects.get(code="basic", version=3).additional_whatsapp_monthly_price),
+            "can_purchase": bool(membership and membership.role == Membership.Role.OWNER),
         })
 
 

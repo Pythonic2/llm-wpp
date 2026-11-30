@@ -47,7 +47,7 @@ from .webhooks import whatsapp_webhook
 from .team_invites import AcceptTeamInviteView
 from .staff_api import StaffCreateView, InitialPasswordView
 from .billing_api import (
-    PublicSignupView, PublicCheckoutStatusView, ExtraCompanyCheckoutView,
+    PublicSignupView, PublicCheckoutStatusView, ExtraCompanyCheckoutView, ExtraNumberCheckoutView,
     BillingQuotaView, BillingProfileStatusView,
     PublicVerifyEmailView, PublicResendEmailView, PublicPricesView,
     SubscriptionListView, SubscriptionCancelView,
@@ -68,6 +68,7 @@ urlpatterns = [
     path("v1/public/resend-email/", PublicResendEmailView.as_view(), name="api-public-resend-email"),
     path("v1/public/checkouts/<uuid:token>/", PublicCheckoutStatusView.as_view(), name="api-public-checkout-status"),
     path("v1/billing/extra-company/", ExtraCompanyCheckoutView.as_view(), name="api-billing-extra-company"),
+    path("v1/companies/<uuid:company_id>/billing/extra-number/", ExtraNumberCheckoutView.as_view(), name="api-billing-extra-number"),
     path("v1/billing/profile/status/", BillingProfileStatusView.as_view(), name="api-billing-profile-status"),
     path("v1/billing/subscriptions/", SubscriptionListView.as_view(), name="api-billing-subscriptions"),
     path("v1/billing/subscriptions/<uuid:checkout_id>/cancel/", SubscriptionCancelView.as_view(), name="api-billing-subscription-cancel"),

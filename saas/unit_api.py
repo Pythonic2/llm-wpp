@@ -41,7 +41,7 @@ class UnitListView(APIView):
 
     def post(self, request, company_id):
         _company_for_request(request, company_id, "admin")
-        raise ValidationError({"detail": "Para outro segmento ou número, contrate uma nova empresa."})
+        raise ValidationError({"detail": "O vínculo do número à empresa não pode ser alterado."})
 
 
 class UnitDetailView(APIView):

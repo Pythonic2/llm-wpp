@@ -43,10 +43,9 @@ def provision_checkout(checkout):
 def unit_number_capacity(unit):
     """Slots are owned by a single unit; a lapsed subscription no longer counts."""
     company = unit.company
-    if company.billing_status == Company.BillingStatus.LEGACY:
-        return None
-    included = 1 if unit.is_default else 0
-    if not unit.is_default:
+    legacy = company.billing_status == Company.BillingStatus.LEGACY
+    included = max(1 if unit.is_default else 0, unit.legacy_number_allowance) if legacy else (1 if unit.is_default else 0)
+    if not unit.is_default and not legacy:
         included += BillingCheckout.objects.filter(
             company=company, business_unit=unit, kind=BillingCheckout.Kind.EXTRA_UNIT,
             status=BillingCheckout.Status.PAID,
@@ -73,13 +72,15 @@ def unit_number_capacity(unit):
         ).filter(entitled_environment_q()).filter(
             Q(overdue_since__isnull=True) | Q(overdue_since__gte=timezone.now() - PAYMENT_GRACE),
         ).count()
+        paid_slots += BillingCheckout.objects.filter(
+            company=company, business_unit__isnull=True, kind=BillingCheckout.Kind.EXTRA_NUMBER,
+            cancel_confirmed_at__isnull=False, cancel_access_until__gt=timezone.now(),
+        ).filter(entitled_environment_q()).exclude(status=BillingCheckout.Status.PAID).count()
     return included + paid_slots
 
 
 def number_capacity(company):
-    if company.billing_status == Company.BillingStatus.LEGACY:
-        return None
-    return sum(unit_number_capacity(unit) or 0 for unit in BusinessUnit.objects.filter(company=company))
+    return sum(unit_number_capacity(unit) for unit in BusinessUnit.objects.filter(company=company))
 
 
 def trial_available(company, *, now=None):
@@ -162,19 +163,15 @@ def assert_number_capacity(company, *, unit=None, existing_number=None):
         unit = BusinessUnit.objects.get(company=company, is_default=True)
     if unit.company_id != company.pk:
         raise ValidationError({"business_unit_id": "Unidade não encontrada nesta empresa."})
-    if existing_number is not None and existing_number.is_active and existing_number.company_id == company.pk:
+    capacity = unit_number_capacity(unit)
+    registered = WhatsAppNumber.objects.filter(company=company).filter(
+        Q(business_unit=unit) | (Q(business_unit__isnull=True) if unit.is_default else Q(pk__isnull=True)),
+    ).count()
+    if (existing_number is not None and existing_number.company_id == company.pk
+            and (existing_number.business_unit_id == unit.pk or existing_number.business_unit_id is None and unit.is_default)
+            and (existing_number.is_active or registered <= capacity)):
         return
     if not unit.is_default:
         raise ValidationError({"detail": "Para outro segmento, contrate uma nova empresa."})
-    if WhatsAppNumber.objects.filter(company=company, is_active=True).exists():
-        raise ValidationError({"detail": "Para conectar outro número, contrate uma nova empresa."})
-    if company.billing_status == Company.BillingStatus.LEGACY:
-        return
-    capacity = unit_number_capacity(unit)
-    if capacity is None:
-        return
-    used = WhatsAppNumber.objects.filter(company=company, is_active=True).filter(
-        Q(business_unit=unit) | (Q(business_unit__isnull=True) if unit.is_default else Q(pk__isnull=True)),
-    ).count()
-    if used >= capacity:
-        raise ValidationError({"detail": "Para conectar outro número, contrate uma nova empresa."})
+    if registered >= capacity:
+        raise ValidationError({"detail": "Contrate um número adicional para esta empresa antes de conectá-lo."})

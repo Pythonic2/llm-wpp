@@ -318,4 +318,4 @@ def test_backfill_preserves_existing_number_links(tenant_data):
     assert company.plan.additional_whatsapp_monthly_price == Decimal("49.90")
     assert number.business_unit_id == default_unit(company).pk
     assert conversation.business_unit_id == number.business_unit_id
-    assert number_capacity(company) is None
+    assert number_capacity(company) == 1

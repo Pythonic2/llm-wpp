@@ -12,7 +12,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from saas.models import BillingCheckout, BillingCustomer, BillingEvent, Company, Membership, WhatsAppNumber
-from saas.billing import assert_number_capacity, company_billing_available, unit_number_capacity
+from saas.billing import assert_number_capacity, company_billing_available, number_billing_available, number_capacity, unit_number_capacity
 from saas.mercado_pago import MercadoPagoClient, reconcile
 
 
@@ -56,7 +56,7 @@ def signed_webhook(client, subscription_id, *, request_id="event-1", topic="subs
 def test_new_mp_plan_and_signup_are_pending_until_approved_payment(client, mp_settings):
     prices = client.get(reverse("api-public-prices")).json()
     assert prices == {
-        "first_company_price": "149.90", "extra_company_price": "89.90", "included_numbers": 1,
+        "first_company_price": "149.90", "extra_company_price": "89.90", "extra_number_price": "29.90", "included_numbers": 1,
         "provider_name": "Mercado Pago", "test_mode": True,
         "checkout_enabled": True,
     }
@@ -219,7 +219,6 @@ def test_mp_extra_company_includes_number_and_retires_single_resource_checkouts(
         assert checkout.amount == Decimal("89.90")
         assert checkout.company.plan.version == 3
         assert checkout.company.plan.included_whatsapp_numbers == 1
-        assert client.post(f"/api/v1/companies/{checkout.company_id}/billing/extra-number/", {}).status_code == 404
         assert client.post(f"/api/v1/companies/{checkout.company_id}/billing/extra-unit/", {}).status_code == 404
         other = get_user_model().objects.create_user("other", password="test", email="other@example.test")
         client.force_login(other)
@@ -310,7 +309,7 @@ def test_historical_paid_unit_is_reconciled_once_without_new_sales(client, mp_se
         assert unit_number_capacity(company.business_units.get(is_default=True)) == 1
 
 
-def test_historical_extra_slots_do_not_allow_new_numbers(mp_settings):
+def test_paid_extra_slot_allows_one_new_number_in_default_unit(mp_settings):
     from rest_framework.exceptions import ValidationError
     user = get_user_model().objects.create_user("slots-owner", password="test", email="slots-owner@example.test")
     company = Company.objects.create(name="Slots", slug=f"slots-{uuid.uuid4().hex[:8]}", billing_status=Company.BillingStatus.ACTIVE)
@@ -323,15 +322,150 @@ def test_historical_extra_slots_do_not_allow_new_numbers(mp_settings):
                                    amount=Decimal("89.90"), payment_environment="sandbox")
     WhatsAppNumber.objects.create(company=company, business_unit=default, phone_number_id="slot-default",
                                   display_phone_number="+551100000001")
-    with pytest.raises(ValidationError, match="outro número"):
+    with pytest.raises(ValidationError, match="número adicional"):
         assert_number_capacity(company, unit=default)
     with pytest.raises(ValidationError, match="outro segmento"):
         assert_number_capacity(company, unit=extra)
     BillingCheckout.objects.create(user=user, company=company, business_unit=default,
                                    kind=BillingCheckout.Kind.EXTRA_NUMBER, status=BillingCheckout.Status.PAID,
                                    amount=Decimal("29.90"), payment_environment="sandbox")
-    with pytest.raises(ValidationError, match="outro número"):
+    assert_number_capacity(company, unit=default)
+    WhatsAppNumber.objects.create(company=company, business_unit=default, phone_number_id="slot-paid-extra",
+                                  display_phone_number="+551100000003")
+    with pytest.raises(ValidationError, match="número adicional"):
         assert_number_capacity(company, unit=default)
+
+
+def test_extra_number_checkout_requires_owner_and_approved_payment(client, mp_settings):
+    from rest_framework.exceptions import ValidationError
+
+    owner = get_user_model().objects.create_user("number-owner", password="test", email="numbers@example.test")
+    outsider = get_user_model().objects.create_user("number-outsider", password="test", email="other@example.test")
+    company = Company.objects.create(name="Números", slug=f"numbers-{uuid.uuid4().hex[:8]}",
+                                     billing_status=Company.BillingStatus.ACTIVE)
+    Membership.objects.create(user=owner, company=company, role=Membership.Role.OWNER)
+    BillingCustomer.objects.create(user=owner, full_name="Titular")
+    BillingCheckout.objects.create(user=owner, company=company, kind=BillingCheckout.Kind.FIRST_COMPANY,
+                                   status=BillingCheckout.Status.PAID, amount=Decimal("149.90"),
+                                   payment_environment="sandbox")
+    default = company.business_units.get(is_default=True)
+    WhatsAppNumber.objects.create(company=company, business_unit=default, phone_number_id="included-number",
+                                  display_phone_number="+551100000001")
+    url = reverse("api-billing-extra-number", args=[company.pk])
+    client.force_login(outsider)
+    assert client.post(url, {}, HTTP_IDEMPOTENCY_KEY="other-company").status_code == 403
+    assert BillingCheckout.objects.filter(company=company, kind=BillingCheckout.Kind.EXTRA_NUMBER).count() == 0
+
+    client.force_login(owner)
+    approved = False
+    checkout = None
+    provider_posts = []
+
+    def provider(_self, method, path, *, json=None, params=None):
+        if method == "POST" and path == "/preapproval":
+            provider_posts.append(path)
+            assert json["auto_recurring"]["transaction_amount"] == 29.90
+            return {"id": SUBSCRIPTION_ID,
+                    "init_point": f"https://www.mercadopago.com.br/subscriptions/checkout?preapproval_id={SUBSCRIPTION_ID}"}
+        if method == "GET" and path == f"/preapproval/{SUBSCRIPTION_ID}":
+            return {"id": SUBSCRIPTION_ID, "external_reference": str(checkout.pk),
+                    "payer_email": owner.email, "status": "authorized",
+                    "auto_recurring": {"frequency": 1, "frequency_type": "months",
+                                       "transaction_amount": 29.90, "currency_id": "BRL"}}
+        if method == "GET" and path == "/authorized_payments/search":
+            return {"results": [{"preapproval_id": SUBSCRIPTION_ID, "currency_id": "BRL",
+                                 "transaction_amount": "29.90", "payment": {"id": 456, "status": "approved"}}] if approved else [],
+                    "paging": {"total": int(approved)}}
+        if method == "GET" and path == "/v1/payments/456":
+            return {"id": 456, "status": "approved", "transaction_amount": "29.90",
+                    "date_approved": datetime.now(dt_timezone.utc).isoformat()}
+        raise AssertionError((method, path))
+
+    with patch.object(MercadoPagoClient, "request", provider):
+        response = client.post(url, {}, HTTP_IDEMPOTENCY_KEY="extra-number-1")
+        assert response.status_code == 201, response.json()
+        checkout = BillingCheckout.objects.get(pk=response.json()["id"])
+        assert checkout.amount == Decimal("29.90")
+        assert checkout.company_id == company.pk and checkout.business_unit_id == default.pk
+        assert number_capacity(company) == 1
+        quota = client.get(reverse("api-billing-quota", args=[company.pk])).json()
+        assert quota["extra_number_price"] == "29.90"
+        assert quota["paid_extra_numbers"] == 0 and quota["number_capacity"] == 1
+        assert quota["can_add_number"] is False
+        number_url = reverse("api-whatsapp-numbers", args=[company.pk])
+        number_data = {"phone_number_id": "paid-extra-number", "display_phone_number": "+551100000002",
+                       "is_active": True, "ai_enabled": True}
+        assert client.post(number_url, number_data).status_code == 400
+        with pytest.raises(ValidationError, match="número adicional"):
+            assert_number_capacity(company, unit=default)
+        repeated = client.post(url, {}, HTTP_IDEMPOTENCY_KEY="extra-number-1")
+        assert repeated.status_code == 200 and repeated.json()["id"] == str(checkout.pk)
+        assert len(provider_posts) == 1
+        other_company = Company.objects.create(name="Outro tenant", slug=f"other-tenant-{uuid.uuid4().hex[:8]}")
+        Membership.objects.create(user=owner, company=other_company, role=Membership.Role.OWNER)
+        cross_company = client.post(reverse("api-billing-extra-number", args=[other_company.pk]), {},
+                                    HTTP_IDEMPOTENCY_KEY="extra-number-1")
+        assert cross_company.status_code == 400
+        assert not BillingCheckout.objects.filter(company=other_company, kind=BillingCheckout.Kind.EXTRA_NUMBER).exists()
+        assert signed_webhook(client, SUBSCRIPTION_ID).status_code == 200
+        assert number_capacity(company) == 1
+        approved = True
+        assert signed_webhook(client, SUBSCRIPTION_ID, request_id="number-paid").status_code == 200
+        assert number_capacity(company) == 2
+        quota = client.get(reverse("api-billing-quota", args=[company.pk])).json()
+        assert quota["paid_extra_numbers"] == 1 and quota["number_capacity"] == 2
+        assert quota["can_add_number"] is True
+        assert_number_capacity(company, unit=default)
+        created = client.post(number_url, number_data)
+        assert created.status_code == 201, created.json()
+        assert created.json()["is_active"] is True
+        assert WhatsAppNumber.objects.filter(company=company, is_active=True).count() == 2
+        assert client.post(number_url, {"phone_number_id": "third-number", "display_phone_number": "+551100000003",
+                                        "is_active": True}).status_code == 400
+        detail_url = reverse("api-whatsapp-number", args=[company.pk, created.json()["id"]])
+        assert client.patch(detail_url, json.dumps({"is_active": False}), content_type="application/json").status_code == 200
+        assert client.get(reverse("api-billing-quota", args=[company.pk])).json()["can_add_number"] is False
+        assert client.post(number_url, {"phone_number_id": "inactive-third", "display_phone_number": "+551100000004",
+                                        "is_active": False}).status_code == 400
+        assert client.patch(detail_url, json.dumps({"is_active": True}), content_type="application/json").status_code == 200
+        checkout.status = BillingCheckout.Status.REVOKED
+        checkout.save(update_fields=["status"])
+        assert not number_billing_available(WhatsAppNumber.objects.get(phone_number_id="paid-extra-number"))
+        assert BillingCheckout.objects.filter(company=company, kind=BillingCheckout.Kind.EXTRA_NUMBER).count() == 1
+
+
+def test_legacy_numbers_are_preserved_but_new_slots_require_payment(mp_settings):
+    from django.apps import apps
+    from importlib import import_module
+    from rest_framework.exceptions import ValidationError
+
+    owner = get_user_model().objects.create_user("legacy-number-owner", password="test")
+    company = Company.objects.create(name="Legada", slug=f"legacy-numbers-{uuid.uuid4().hex[:8]}",
+                                     billing_status=Company.BillingStatus.LEGACY)
+    unit = company.business_units.get(is_default=True)
+    WhatsAppNumber.objects.create(company=company, business_unit=unit, phone_number_id="legacy-active",
+                                  display_phone_number="+551100000001")
+    WhatsAppNumber.objects.create(company=company, business_unit=unit, phone_number_id="legacy-inactive",
+                                  display_phone_number="+551100000002", is_active=False)
+    migration = import_module("saas.migrations.0032_legacy_number_allowance")
+    class SchemaEditor:
+        connection = type("Connection", (), {"alias": "default"})()
+    migration.preserve_legacy_numbers(apps, SchemaEditor())
+    unit.refresh_from_db()
+    assert unit.legacy_number_allowance == 2
+    assert number_capacity(company) == 2
+    with pytest.raises(ValidationError, match="número adicional"):
+        assert_number_capacity(company, unit=unit)
+    assert_number_capacity(company, unit=unit,
+                           existing_number=WhatsAppNumber.objects.get(phone_number_id="legacy-inactive"))
+    WhatsAppNumber.objects.filter(phone_number_id="legacy-inactive").update(is_active=True)
+    with pytest.raises(ValidationError, match="número adicional"):
+        assert_number_capacity(company, unit=unit)
+    BillingCheckout.objects.create(user=owner, company=company, business_unit=unit,
+                                   kind=BillingCheckout.Kind.EXTRA_NUMBER, status=BillingCheckout.Status.PAID,
+                                   amount=Decimal("29.90"), payment_environment="sandbox")
+    assert number_capacity(company) == 3
+    assert_number_capacity(company, unit=unit)
 
 
 def test_number_move_and_purchase_cannot_use_another_units_capacity(client, mp_settings):
@@ -359,5 +493,5 @@ def test_number_move_and_purchase_cannot_use_another_units_capacity(client, mp_s
     foreign = client.post(f"/api/v1/companies/{company.pk}/billing/extra-number/",
                           json.dumps({"business_unit_id": str(other_company.business_units.get(is_default=True).pk)}),
                           content_type="application/json", HTTP_IDEMPOTENCY_KEY="foreign-unit")
-    assert foreign.status_code == 404
+    assert foreign.status_code == 400
     assert not BillingCheckout.objects.filter(request_key="foreign-unit").exists()

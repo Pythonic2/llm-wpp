@@ -606,8 +606,7 @@ class WhatsAppNumberListView(CompanyModelListCreateView):
         with transaction.atomic():
             company = Company.objects.select_for_update().get(pk=company_id)
             unit = resolve_unit(company, request.data.get("business_unit_id"))
-            if request.data.get("is_active", True):
-                assert_number_capacity(company, unit=unit)
+            assert_number_capacity(company, unit=unit)
             serializer = self.serializer_class(data=request.data)
             serializer.is_valid(raise_exception=True)
             serializer.save(company=company, business_unit=unit)
