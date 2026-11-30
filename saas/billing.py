@@ -89,8 +89,12 @@ def trial_available(company, *, now=None):
 
 def number_billing_available(number):
     """Keep the oldest connected numbers entitled when a paid extra slot lapses."""
+    # Admin changes must take effect even when a worker holds an older model instance.
+    number = WhatsAppNumber.objects.select_related("company", "business_unit").filter(pk=number.pk).first()
+    if number is None or not number.is_active:
+        return False
     company = number.company
-    if not number.is_active or not company_billing_available(company):
+    if not company_billing_available(company):
         return False
     unit = number.business_unit or BusinessUnit.objects.get(company=company, is_default=True)
     if not unit.is_active:

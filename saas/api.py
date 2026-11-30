@@ -100,7 +100,7 @@ def _company_for_request(request, company_id, minimum_role="agent"):
     company = Company.objects.filter(pk=company_id).first()
     if company is None:
         raise NotFound("Empresa não encontrada.")
-    if not company_billing_available(company) and not request.user.is_superuser:
+    if not company_billing_available(company):
         raise NotFound("Empresa ainda não disponível.")
     if request.user.is_superuser:
         return company, None
@@ -161,7 +161,7 @@ class LoginView(APIView):
         if user.is_superuser:
             companies = [
                 {**CompanySerializer(company).data, "role": "owner"}
-                for company in Company.objects.all()
+                for company in accessible_companies()
             ]
         return Response({"user": UserSerializer(user).data, "companies": companies})
 
@@ -194,7 +194,7 @@ class MeView(APIView):
         if request.user.is_superuser:
             companies = [
                 {**CompanySerializer(company).data, "role": "owner"}
-                for company in Company.objects.all()
+                for company in accessible_companies()
             ]
         return Response({"user": UserSerializer(request.user).data, "companies": companies})
 
@@ -204,7 +204,7 @@ class CompanyListView(APIView):
 
     def get(self, request):
         if request.user.is_superuser:
-            companies = Company.objects.all()
+            companies = accessible_companies()
             roles = {str(item.pk): "owner" for item in companies}
         else:
             memberships = Membership.objects.filter(user=request.user, company__in=accessible_companies()).select_related("company")

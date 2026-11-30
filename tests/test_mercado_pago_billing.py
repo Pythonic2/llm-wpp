@@ -11,7 +11,7 @@ from django.contrib.auth import get_user_model
 from django.urls import reverse
 from django.utils import timezone
 
-from saas.models import BillingCheckout, BillingEvent, Company, Membership, WhatsAppNumber
+from saas.models import BillingCheckout, BillingCustomer, BillingEvent, Company, Membership, WhatsAppNumber
 from saas.billing import assert_number_capacity, company_billing_available, unit_number_capacity
 from saas.mercado_pago import MercadoPagoClient, reconcile
 
@@ -226,6 +226,49 @@ def test_mp_extra_company_includes_number_and_retires_single_resource_checkouts(
         denied = client.post(reverse("api-billing-extra-company"), {"company_name": "Sem acesso"}, HTTP_IDEMPOTENCY_KEY="company-2")
         assert denied.status_code == 403
         assert provider.call_count == 1
+
+
+def test_unpaid_extra_company_is_hidden_from_superuser_until_payment(client, mp_settings, settings):
+    settings.MERCADO_PAGO_MODE = "production"
+    settings.MERCADO_PAGO_ALLOW_PRODUCTION = True
+    owner = get_user_model().objects.create_superuser("billing-admin", password="test", email="admin@example.test")
+    BillingCustomer.objects.create(user=owner, full_name="Administrador")
+    existing = Company.objects.create(name="Existente", slug=f"existing-{uuid.uuid4().hex[:8]}")
+    pending = Company.objects.create(
+        name="Aguardando pagamento", slug=f"pending-{uuid.uuid4().hex[:8]}",
+        billing_status=Company.BillingStatus.PENDING,
+    )
+    Membership.objects.create(user=owner, company=pending, role=Membership.Role.OWNER)
+    checkout = BillingCheckout.objects.create(
+        user=owner, company=pending, kind=BillingCheckout.Kind.EXTRA_COMPANY,
+        amount=Decimal("89.90"), status=BillingCheckout.Status.PENDING,
+        payment_environment="production",
+    )
+    client.force_login(owner)
+
+    for response in (client.get(reverse("api-me")), client.get(reverse("api-companies"))):
+        companies = response.json()["companies"] if isinstance(response.json(), dict) else response.json()
+        assert str(existing.pk) in {item["id"] for item in companies}
+        assert str(pending.pk) not in {item["id"] for item in companies}
+    assert client.get(reverse("api-company", args=[pending.pk])).status_code == 404
+    assert client.get(reverse("api-whatsapp-numbers", args=[pending.pk])).status_code == 404
+    assert client.post(reverse("api-whatsapp-numbers", args=[pending.pk]), {}).status_code == 404
+    status_response = client.get(reverse("api-public-checkout-status", args=[checkout.status_token]))
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == BillingCheckout.Status.PENDING
+
+    client.logout()
+    login_response = client.post(reverse("api-login"), {"username": owner.username, "password": "test"})
+    assert login_response.status_code == 200
+    assert str(pending.pk) not in {item["id"] for item in login_response.json()["companies"]}
+
+    checkout.status = BillingCheckout.Status.PAID
+    checkout.paid_at = timezone.now()
+    checkout.save(update_fields=["status", "paid_at"])
+    pending.billing_status = Company.BillingStatus.ACTIVE
+    pending.save(update_fields=["billing_status"])
+    assert str(pending.pk) in {item["id"] for item in client.get(reverse("api-me")).json()["companies"]}
+    assert client.get(reverse("api-company", args=[pending.pk])).status_code == 200
 
 
 def test_historical_paid_unit_is_reconciled_once_without_new_sales(client, mp_settings):

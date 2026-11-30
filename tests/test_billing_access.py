@@ -21,6 +21,13 @@ def paid_checkout(company, user, *, kind=BillingCheckout.Kind.FIRST_COMPANY, env
     )
 
 
+def test_number_access_uses_current_database_state(tenant_data):
+    number = tenant_data["number"]
+    assert number_billing_available(number)
+    WhatsAppNumber.objects.filter(pk=number.pk).update(is_active=False)
+    assert not number_billing_available(number)
+
+
 def test_paid_access_requires_matching_environment_and_is_company_scoped(tenant_data, settings):
     settings.MERCADO_PAGO_MODE = "test"
     settings.MERCADO_PAGO_ALLOW_PUBLIC_TEST = True
