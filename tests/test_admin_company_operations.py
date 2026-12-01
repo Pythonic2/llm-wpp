@@ -13,7 +13,7 @@ from django.utils import timezone
 
 from saas.billing import accessible_companies, active_environment, company_billing_available, number_billing_available
 from saas.admin import BillingAuditAdmin, BusinessUnitReviewAdmin, PlanVersionAdmin
-from saas.models import BillingCheckout, CatalogCategory, CatalogItem, Company, KnowledgeChunk, PlanPriceRevision, Sale
+from saas.models import BillingCheckout, CatalogCategory, CatalogItem, Company, KnowledgeChunk, Membership, PlanPriceRevision, Sale
 
 
 pytestmark = pytest.mark.django_db
@@ -57,7 +57,76 @@ def admin_action(client, superuser, action, company):
     )
 
 
-@pytest.mark.parametrize("days", [7, 14])
+@pytest.mark.parametrize("days", [7, 14, 30])
+def test_user_admin_grants_trial_to_single_owned_company(client, tenant_data, days):
+    user = tenant_data["user"]
+    company = tenant_data["company"]
+    company.billing_status = Company.BillingStatus.PENDING
+    company.save(update_fields=["billing_status"])
+    Membership.objects.filter(user=user, company=company).update(role=Membership.Role.OWNER)
+    checkout = BillingCheckout.objects.create(
+        company=company, user=user, kind=BillingCheckout.Kind.FIRST_COMPANY,
+        status=BillingCheckout.Status.PENDING, amount=Decimal("149.90"),
+    )
+    superuser = get_user_model().objects.create_superuser(f"trial-admin-{days}", password="test")
+    client.force_login(superuser)
+    before = timezone.now()
+    response = client.post(
+        reverse("admin:auth_user_changelist"),
+        {"action": f"grant_trial_{days}", "_selected_action": [str(user.pk)]},
+    )
+    assert response.status_code == 302
+    company.refresh_from_db()
+    assert before + timedelta(days=days) <= company.trial_expires_at <= timezone.now() + timedelta(days=days)
+    assert company_billing_available(company)
+    checkout.refresh_from_db()
+    assert checkout.status == BillingCheckout.Status.PENDING
+    assert LogEntry.objects.filter(object_id=str(company.pk), user=superuser).exists()
+    company.trial_expires_at = timezone.now() - timedelta(seconds=1)
+    company.save(update_fields=["trial_expires_at"])
+    assert not company_billing_available(company)
+
+
+def test_user_admin_skips_ambiguous_and_non_owner_users(client, tenant_data):
+    owner = tenant_data["user"]
+    company = tenant_data["company"]
+    other_company = tenant_data["company_b"]
+    Membership.objects.filter(user=owner, company=company).update(role=Membership.Role.OWNER)
+    Membership.objects.create(user=owner, company=other_company, role=Membership.Role.OWNER)
+    non_owner = tenant_data["other"]
+    superuser = get_user_model().objects.create_superuser("trial-admin-ambiguous", password="test")
+    client.force_login(superuser)
+    response = client.post(
+        reverse("admin:auth_user_changelist"),
+        {"action": "grant_trial_7", "_selected_action": [str(owner.pk), str(non_owner.pk)]},
+        follow=True,
+    )
+    assert response.status_code == 200
+    assert any("2 usuário(s) ignorado(s)" in str(message) for message in list(response.context["messages"]))
+    company.refresh_from_db()
+    other_company.refresh_from_db()
+    assert company.trial_expires_at is None
+    assert other_company.trial_expires_at is None
+
+
+def test_staff_cannot_grant_trial_through_user_admin(client, tenant_data):
+    owner = tenant_data["user"]
+    company = tenant_data["company"]
+    Membership.objects.filter(user=owner, company=company).update(role=Membership.Role.OWNER)
+    staff = get_user_model().objects.create_user("trial-staff", password="test", is_staff=True)
+    staff.user_permissions.add(Permission.objects.get(codename="view_user"))
+    staff.user_permissions.add(Permission.objects.get(codename="change_user"))
+    client.force_login(staff)
+    response = client.post(
+        reverse("admin:auth_user_changelist"),
+        {"action": "grant_trial_7", "_selected_action": [str(owner.pk)]},
+    )
+    assert response.status_code in (200, 302)
+    company.refresh_from_db()
+    assert company.trial_expires_at is None
+
+
+@pytest.mark.parametrize("days", [7, 14, 30])
 def test_trial_grant_expires_without_changing_checkout(client, tenant_data, days):
     company = tenant_data["company"]
     company.billing_status = Company.BillingStatus.PENDING

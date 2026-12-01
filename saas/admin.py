@@ -1,6 +1,8 @@
 from datetime import timedelta
 
 from django.contrib import admin, messages
+from django.contrib.auth import get_user_model
+from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 from django import forms
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -18,6 +20,8 @@ from .models import (
 )
 from .billing_pricing import PRICE_FIELDS, plan_prices, record_price_revision
 from .tasks import process_document, process_media_asset
+
+User = get_user_model()
 
 
 class TenantAdmin(admin.ModelAdmin):
@@ -62,7 +66,7 @@ class CompanyAdmin(admin.ModelAdmin):
     )
     list_filter = ("billing_status", "archived_at")
     search_fields = ("name", "slug")
-    actions = ("grant_trial_7", "grant_trial_14", "end_trial", "archive_companies", "restore_companies")
+    actions = ("grant_trial_7", "grant_trial_14", "grant_trial_30", "end_trial", "archive_companies", "restore_companies")
 
     def get_queryset(self, request):
         qs = super().get_queryset(request)
@@ -158,6 +162,10 @@ class CompanyAdmin(admin.ModelAdmin):
     def grant_trial_14(self, request, queryset):
         self._change_companies(request, queryset, operation="grant", days=14)
 
+    @admin.action(description="Conceder teste por 30 dias")
+    def grant_trial_30(self, request, queryset):
+        self._change_companies(request, queryset, operation="grant", days=30)
+
     @admin.action(description="Encerrar teste")
     def end_trial(self, request, queryset):
         self._change_companies(request, queryset, operation="end")
@@ -169,6 +177,56 @@ class CompanyAdmin(admin.ModelAdmin):
     @admin.action(description="Restaurar empresas selecionadas")
     def restore_companies(self, request, queryset):
         self._change_companies(request, queryset, operation="restore")
+
+
+admin.site.unregister(User)
+
+
+@admin.register(User)
+class GestTechUserAdmin(DjangoUserAdmin):
+    actions = ("grant_trial_7", "grant_trial_14", "grant_trial_30")
+
+    def get_actions(self, request):
+        actions = super().get_actions(request)
+        if not request.user.is_superuser:
+            for name in self.actions:
+                actions.pop(name, None)
+        return actions
+
+    def _grant_trial(self, request, queryset, days):
+        if not request.user.is_superuser:
+            self.message_user(request, "Somente superusuários podem conceder testes.", messages.ERROR)
+            return
+        user_ids = list(queryset.values_list("pk", flat=True))
+        companies_by_user = {user_id: set() for user_id in user_ids}
+        for user_id, company_id in Membership.objects.filter(
+            user_id__in=user_ids, role=Membership.Role.OWNER,
+        ).values_list("user_id", "company_id"):
+            companies_by_user[user_id].add(company_id)
+        company_ids = {next(iter(companies)) for companies in companies_by_user.values() if len(companies) == 1}
+        skipped = sum(len(companies) != 1 for companies in companies_by_user.values())
+        if company_ids:
+            admin.site._registry[Company]._change_companies(
+                request, Company.objects.filter(pk__in=company_ids), operation="grant", days=days,
+            )
+        if skipped:
+            self.message_user(
+                request,
+                f"{skipped} usuário(s) ignorado(s): selecione a empresa no Admin de Empresas quando não houver exatamente uma empresa própria.",
+                messages.WARNING,
+            )
+
+    @admin.action(description="Conceder 7 dias de teste à empresa do usuário")
+    def grant_trial_7(self, request, queryset):
+        self._grant_trial(request, queryset, 7)
+
+    @admin.action(description="Conceder 14 dias de teste à empresa do usuário")
+    def grant_trial_14(self, request, queryset):
+        self._grant_trial(request, queryset, 14)
+
+    @admin.action(description="Conceder 30 dias de teste à empresa do usuário")
+    def grant_trial_30(self, request, queryset):
+        self._grant_trial(request, queryset, 30)
 
 
 class BillingAuditAdmin(admin.ModelAdmin):
