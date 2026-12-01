@@ -226,6 +226,7 @@ class CompanyDetailView(APIView):
         data = dict(CompanySerializer(company).data)
         data["ai_instructions"] = company.ai_instructions
         data["hot_lead_notifications_enabled"] = company.hot_lead_notifications_enabled
+        data["order_notifications_enabled"] = company.order_notifications_enabled
         data["hot_lead_notification_phone"] = company.hot_lead_notification_phone
         data["warm_follow_up_enabled"] = company.warm_follow_up_enabled
         if membership is None or membership.role in {Membership.Role.OWNER, Membership.Role.ADMIN}:
@@ -250,6 +251,7 @@ class CompanyDetailView(APIView):
         data = dict(CompanySerializer(company).data)
         data["ai_instructions"] = company.ai_instructions
         data["hot_lead_notifications_enabled"] = company.hot_lead_notifications_enabled
+        data["order_notifications_enabled"] = company.order_notifications_enabled
         data["hot_lead_notification_phone"] = company.hot_lead_notification_phone
         data["warm_follow_up_enabled"] = company.warm_follow_up_enabled
         data["estimated_tax_percent"] = company.estimated_tax_percent
@@ -674,7 +676,8 @@ class EmbeddedSignupCompleteView(APIView):
         waba_id = str(request.data.get("waba_id", "")).strip()
         phone_number_id = str(request.data.get("phone_number_id", "")).strip()
         existing_hint = WhatsAppNumber.objects.filter(company=company, phone_number_id=phone_number_id).first() if phone_number_id else None
-        assert_number_capacity(company, unit=unit, existing_number=existing_hint)
+        if phone_number_id:
+            assert_number_capacity(company, unit=unit, existing_number=existing_hint)
         event = str(request.data.get("event", "")).strip()
         coexistence = event == "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING"
         if event not in {"FINISH", "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING"}:

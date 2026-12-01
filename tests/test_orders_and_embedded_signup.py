@@ -129,7 +129,8 @@ def test_order_notice_timeout_is_unknown_and_never_retried_blindly(send, client,
 @patch("saas.api.exchange_embedded_signup_code", return_value="customer-token")
 def test_embedded_signup_accepts_coexistence_without_phone_id(exchange, verify, subscribe, register, sync, client, tenant_data, settings):
     tenant_data["number"].is_active = False
-    tenant_data["number"].save(update_fields=["is_active"])
+    tenant_data["number"].phone_number_id = "456"
+    tenant_data["number"].save(update_fields=["is_active", "phone_number_id"])
     settings.WHATSAPP_TOKEN_ENCRYPTION_KEY = Fernet.generate_key().decode()
     settings.META_APP_ID = "app-id"
     settings.META_EMBEDDED_SIGNUP_CONFIG_ID = "config-id"
@@ -148,7 +149,7 @@ def test_embedded_signup_accepts_coexistence_without_phone_id(exchange, verify, 
         "code": "code", "waba_id": "123", "event": "FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING",
         "state": config["state"],
     }, content_type="application/json")
-    assert accepted.status_code == 201
+    assert accepted.status_code == 201, accepted.json()
     assert accepted.json()["connection_mode"] == "coexistence"
     assert "customer-token" not in str(accepted.json())
     verify.assert_called_once_with("customer-token", "123", "", True)

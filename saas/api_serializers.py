@@ -58,6 +58,7 @@ class CompanyAISettingsSerializer(serializers.ModelSerializer):
         fields = (
             "ai_instructions",
             "hot_lead_notifications_enabled",
+            "order_notifications_enabled",
             "hot_lead_notification_phone",
             "warm_follow_up_enabled",
             "business_profile",
@@ -98,7 +99,11 @@ class CompanyAISettingsSerializer(serializers.ModelSerializer):
             "hot_lead_notification_phone",
             getattr(self.instance, "hot_lead_notification_phone", ""),
         )
-        if enabled and not phone:
+        orders_enabled = attrs.get(
+            "order_notifications_enabled",
+            getattr(self.instance, "order_notifications_enabled", False),
+        )
+        if (enabled or orders_enabled) and not phone:
             raise serializers.ValidationError(
                 {"hot_lead_notification_phone": "Cadastre o WhatsApp que receberá os alertas."}
             )

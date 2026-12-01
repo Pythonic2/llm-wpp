@@ -370,9 +370,12 @@ class ExtraNumberCheckoutView(APIView):
             user=request.user, company_id=company_id, role=Membership.Role.OWNER,
             company__archived_at__isnull=True,
         ).select_related("company").first()
-        if membership is None:
+        if membership is None and not request.user.is_superuser:
             raise PermissionDenied("Somente o proprietário desta empresa pode contratar números.")
-        if not company_billing_available(membership.company):
+        company = membership.company if membership else Company.objects.filter(pk=company_id, archived_at__isnull=True).first()
+        if company is None:
+            raise PermissionDenied("Empresa não encontrada.")
+        if not company_billing_available(company):
             raise ValidationError({"detail": "A assinatura desta empresa não está ativa."})
         serializer = MercadoPagoExtraNumberInput(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -476,7 +479,9 @@ class BillingQuotaView(APIView):
             "numbers_over_limit": WhatsAppNumber.objects.filter(company=company).count() > capacity,
             "first_company_price": str(plan.first_company_monthly_price), "extra_company_price": str(plan.extra_company_monthly_price),
             "extra_number_price": str(PlanVersion.objects.get(code="basic", version=3).additional_whatsapp_monthly_price),
-            "can_purchase": bool(membership and membership.role == Membership.Role.OWNER),
+            "can_purchase": company_billing_available(company) and bool(
+                request.user.is_superuser or membership and membership.role == Membership.Role.OWNER
+            ),
         })
 
 
@@ -485,8 +490,11 @@ class SubscriptionListView(APIView):
 
     def get(self, request):
         owned = Membership.objects.filter(user=request.user, role=Membership.Role.OWNER).values("company_id")
+        visible = Q(company_id__in=owned)
+        if request.user.is_superuser:
+            visible |= Q(user=request.user)
         checkouts = BillingCheckout.objects.filter(
-            company_id__in=owned,
+            visible,
             kind__in=[BillingCheckout.Kind.FIRST_COMPANY, BillingCheckout.Kind.EXTRA_COMPANY,
                      BillingCheckout.Kind.EXTRA_UNIT, BillingCheckout.Kind.EXTRA_NUMBER],
             status__in=[BillingCheckout.Status.PAID, BillingCheckout.Status.REVOKED],
@@ -511,8 +519,9 @@ class SubscriptionCancelView(APIView):
     def post(self, request, checkout_id):
         checkout = BillingCheckout.objects.select_related("company").filter(pk=checkout_id).first()
         if (checkout is None or checkout.user_id != request.user.pk or
-                not Membership.objects.filter(company=checkout.company, user=request.user,
-                                              role=Membership.Role.OWNER).exists()):
+                (not request.user.is_superuser and not Membership.objects.filter(
+                    company=checkout.company, user=request.user, role=Membership.Role.OWNER,
+                ).exists())):
             raise PermissionDenied("Assinatura não encontrada para este proprietário.")
         try:
             cancelled = cancel_subscription_at_period_end(checkout)

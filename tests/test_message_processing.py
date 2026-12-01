@@ -4,21 +4,21 @@ from django.utils import timezone
 import pytest
 
 from saas.models import Conversation, Message, Order
-from saas.tasks import analyze_conversation, answer_inbound_message, notify_hot_lead
+from saas.tasks import analyze_conversation, answer_inbound_message, notify_hot_lead, notify_pending_order
 from saas.tasks import is_explicit_payment_receipt
 
 
 pytestmark = pytest.mark.django_db
 
 
-def inbound(tenant_data, external_id="wamid.in"):
+def inbound(tenant_data, external_id="wamid.in", text="Olá"):
     return Message.objects.create(
         company=tenant_data["company"],
         conversation=tenant_data["conversation"],
         external_id=external_id,
         direction=Message.Direction.INBOUND,
         message_type="text",
-        text="Olá",
+        text=text,
         ai_status=Message.AIStatus.QUEUED,
     )
 
@@ -104,7 +104,7 @@ def test_sales_analysis_updates_follow_up(analysis, tenant_data):
 def test_order_analysis_deduplicates_by_request_message_after_rejection(
     analysis, notify, tenant_data, django_capture_on_commit_callbacks,
 ):
-    first = inbound(tenant_data, "wamid.order.first")
+    first = inbound(tenant_data, "wamid.order.first", "Quero comprar um leite")
     analysis.return_value = {
         "temperature": "hot", "score": 90, "summary": "Cliente fez um pedido.",
         "buying_signals": [], "objections": [], "recommended_action": "Revisar pedido.",
@@ -115,7 +115,8 @@ def test_order_analysis_deduplicates_by_request_message_after_rejection(
         analyze_conversation.run(tenant_data["conversation"].pk)
     order = Order.objects.get(conversation=tenant_data["conversation"])
     order.status = Order.Status.REJECTED
-    order.save(update_fields=["status"])
+    order.decided_at = timezone.now()
+    order.save(update_fields=["status", "decided_at"])
 
     inbound(tenant_data, "wamid.order.followup")
     with django_capture_on_commit_callbacks(execute=True):
@@ -123,12 +124,87 @@ def test_order_analysis_deduplicates_by_request_message_after_rejection(
     assert Order.objects.filter(conversation=tenant_data["conversation"]).count() == 1
     assert notify.call_count == 1
 
-    second = inbound(tenant_data, "wamid.order.second")
+    second = inbound(tenant_data, "wamid.order.second", "Quero pedir mais um leite")
     analysis.return_value["order_source_message_id"] = second.pk
     with django_capture_on_commit_callbacks(execute=True):
         analyze_conversation.run(tenant_data["conversation"].pk)
     assert Order.objects.filter(conversation=tenant_data["conversation"]).count() == 2
     assert notify.call_count == 2
+
+
+@patch("saas.tasks.notify_pending_order.delay")
+@patch("saas.tasks.analyze_sales_conversation")
+def test_order_analysis_stops_while_approval_is_pending_and_requires_new_request(
+    analysis, notify, tenant_data, django_capture_on_commit_callbacks,
+):
+    first = inbound(tenant_data, "wamid.order.initial", "Quero comprar um soro")
+    analysis.return_value = {
+        "temperature": "hot", "score": 90, "summary": "Pedido de soro",
+        "buying_signals": [], "objections": [], "recommended_action": "Aprovar pedido",
+        "order_requested": True, "order_source_message_id": first.pk,
+        "order": {"items": [{"name": "Soro", "quantity": "1"}]},
+    }
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    second = inbound(tenant_data, "wamid.order.repeat", "Pode fazer o pedido de soro")
+    analysis.return_value["order_source_message_id"] = second.pk
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    assert Order.objects.filter(conversation=tenant_data["conversation"]).count() == 1
+    assert notify.call_count == 1
+
+    order = Order.objects.get(conversation=tenant_data["conversation"])
+    order.status = Order.Status.APPROVED
+    order.decided_at = timezone.now()
+    order.save(update_fields=["status", "decided_at"])
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    assert Order.objects.filter(conversation=tenant_data["conversation"]).count() == 1
+
+    third = inbound(tenant_data, "wamid.order.new", "Quero comprar outro soro")
+    analysis.return_value["order_source_message_id"] = third.pk
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    assert Order.objects.filter(conversation=tenant_data["conversation"]).count() == 2
+    assert notify.call_count == 2
+
+
+@patch("saas.tasks.analyze_sales_conversation")
+def test_ai_cannot_create_order_from_quote_or_vague_request(analysis, tenant_data):
+    source = inbound(tenant_data, "wamid.quote", "Qual o preço do soro?")
+    analysis.return_value = {
+        "temperature": "hot", "score": 90, "summary": "Cotação",
+        "buying_signals": [], "objections": [], "recommended_action": "Responder",
+        "order_requested": True, "order_source_message_id": source.pk,
+        "order": {"items": [{"name": "Soro", "quantity": "1"}]},
+    }
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+    source.text = "Quero comprar"
+    source.save(update_fields=["text"])
+    analysis.return_value["order"]["items"] = []
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+    analysis.return_value["order"]["items"] = [{"name": "Soro", "quantity": "1"}]
+    source.text = "Não quero comprar soro agora"
+    source.save(update_fields=["text"])
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+
+
+@patch("saas.tasks.send_whatsapp_text", return_value="wamid.pending-alert")
+def test_order_alert_requires_opt_in_and_sends_only_once(send, tenant_data):
+    company = tenant_data["company"]
+    company.hot_lead_notification_phone = "+5511999999999"
+    company.save(update_fields=["hot_lead_notification_phone"])
+    order = Order.objects.create(company=company, conversation=tenant_data["conversation"])
+    notify_pending_order.run(str(order.pk))
+    send.assert_not_called()
+    company.order_notifications_enabled = True
+    company.save(update_fields=["order_notifications_enabled"])
+    notify_pending_order.run(str(order.pk))
+    notify_pending_order.run(str(order.pk))
+    send.assert_called_once()
 
 
 @patch("saas.tasks.analyze_sales_conversation")

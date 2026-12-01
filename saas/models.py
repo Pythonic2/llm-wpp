@@ -39,11 +39,12 @@ class Company(models.Model):
     desired_margin_percent = models.DecimalField(max_digits=6, decimal_places=3, null=True, blank=True)
     ai_instructions = models.TextField(default=DEFAULT_AI_INSTRUCTIONS, max_length=8000)
     hot_lead_notifications_enabled = models.BooleanField(default=False)
+    order_notifications_enabled = models.BooleanField(default=False)
     warm_follow_up_enabled = models.BooleanField(default=False)
     hot_lead_notification_phone = models.CharField(
         max_length=32,
         blank=True,
-        help_text="WhatsApp que recebe alertas de leads quentes, com DDI e DDD",
+        help_text="WhatsApp que recebe alertas de conversas quentes e pedidos, com DDI e DDD",
     )
     users = models.ManyToManyField(settings.AUTH_USER_MODEL, through="Membership", related_name="companies")
     created_at = models.DateTimeField(auto_now_add=True)

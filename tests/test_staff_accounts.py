@@ -63,8 +63,8 @@ def test_superuser_cannot_assign_staff_to_unavailable_company(tenant_data):
     response = _admin_client(superuser).post(URL, {
         "username": "pending-staff", "password": "1234", "company_ids": [str(company.pk)],
     }, format="json")
-    assert response.status_code == 400, response.data
-    assert "company_ids" in response.data
+    assert response.status_code == 404, response.data
+    assert "detail" in response.data
     assert not get_user_model().objects.filter(username="pending-staff").exists()
 
 

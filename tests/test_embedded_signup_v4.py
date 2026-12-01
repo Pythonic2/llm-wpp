@@ -55,7 +55,8 @@ def test_config_reports_only_missing_variable_names(client, tenant_data, setting
 def test_normal_signup_and_one_use_state(exchange, verify, subscribe, register, sync, client, tenant_data, settings):
     configure(settings)
     tenant_data["number"].is_active = False
-    tenant_data["number"].save(update_fields=["is_active"])
+    tenant_data["number"].phone_number_id = "123456"
+    tenant_data["number"].save(update_fields=["is_active", "phone_number_id"])
     verify.return_value = fake_assets()
     client.force_login(tenant_data["user"])
     config_url, complete_url = urls(tenant_data["company"])

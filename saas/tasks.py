@@ -41,6 +41,22 @@ from .services import (
 logger = logging.getLogger(__name__)
 
 
+def is_explicit_order_request(text):
+    """Require a clear customer action before trusting an AI order suggestion."""
+    normalized = unicodedata.normalize("NFKD", (text or "").casefold())
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
+    if re.search(r"\b(?:nao|nunca|jamais)\s+(?:quero|vou|posso|faca|registre|anote|separe)\s+(?:comprar|pedir|encomendar|reservar|fechar|fazer|pedido)\b", normalized):
+        return False
+    return bool(re.search(
+        r"\b(?:quero|gostaria de|vou|vamos|preciso|pode|podem)\s+"
+        r"(?:mesmo\s+)?(?:comprar|pedir|encomendar|reservar|fechar|fazer\s+(?:(?:o|um|meu)\s+)?pedido)\b"
+        r"|\b(?:faca|registre|anote|separe)\s+(?:o\s+|meu\s+|um\s+)?pedido\b"
+        r"|(?:^|[.!?]\s*)(?:pedido|encomenda|reserva)\s+de\b"
+        r"|\bsolicitacao\s+de\s+(?:compra|pedido)\s+de\b",
+        normalized,
+    ))
+
+
 @shared_task
 def scan_warm_follow_ups():
     """Schedule only recent warm conversations; the worker checks every rule again."""
@@ -258,8 +274,24 @@ def analyze_conversation(conversation_id):
                 pk=source_id, company=conversation.company, conversation=conversation,
                 direction=Message.Direction.INBOUND, message_type="text",
             ).first() if type(source_id) is int and source_id > 0 else None
-            if source is not None:
-                order_data = analysis.get("order", {})
+            order_data = analysis.get("order", {})
+            items = order_data.get("items", []) if isinstance(order_data, dict) else []
+            latest_order = Order.objects.filter(conversation=conversation).order_by("-created_at", "-pk").first()
+            pending_exists = Order.objects.filter(
+                conversation=conversation, status=Order.Status.PENDING,
+            ).exists()
+            is_new_request = not latest_order or (
+                latest_order.status != Order.Status.PENDING
+                and source is not None
+                and (latest_order.source_message_id is None or source.pk > latest_order.source_message_id)
+                and latest_order.decided_at is not None
+                and source.created_at > latest_order.decided_at
+            )
+            if (
+                source is not None and is_explicit_order_request(source.text)
+                and isinstance(items, list) and any(isinstance(item, dict) and str(item.get("name", "")).strip() for item in items)
+                and not pending_exists and is_new_request
+            ):
                 try:
                     raw_total = order_data.get("total")
                     total = None if raw_total in (None, "") else Decimal(str(raw_total))
@@ -281,7 +313,7 @@ def analyze_conversation(conversation_id):
                 if created:
                     transaction.on_commit(lambda order_id=order.pk: notify_pending_order.delay(str(order_id)))
             else:
-                logger.warning("Pedido ignorado por mensagem de origem inválida; conversation_id=%s", conversation.pk)
+                logger.info("Sugestão de pedido ignorada por falta de solicitação nova e explícita; conversation_id=%s", conversation.pk)
         if should_notify_hot_lead:
             transaction.on_commit(lambda: notify_hot_lead.delay(conversation.pk))
 
@@ -314,7 +346,11 @@ def notify_pending_order(order_id):
         "company", "conversation__contact", "conversation__whatsapp_number"
     ).get(pk=order_id)
     company = order.company
-    if order.status != Order.Status.PENDING or not company.hot_lead_notification_phone:
+    if (
+        order.status != Order.Status.PENDING
+        or not company.order_notifications_enabled
+        or not company.hot_lead_notification_phone
+    ):
         return
     text = _pending_order_notification_text(order)
     fingerprint = hashlib.sha256(text.encode()).hexdigest()

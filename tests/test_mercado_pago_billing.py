@@ -434,6 +434,41 @@ def test_extra_number_checkout_requires_owner_and_approved_payment(client, mp_se
         assert BillingCheckout.objects.filter(company=company, kind=BillingCheckout.Kind.EXTRA_NUMBER).count() == 1
 
 
+def test_superuser_can_buy_extra_number_for_legacy_company_without_membership(client, mp_settings):
+    admin = get_user_model().objects.create_superuser(
+        "billing-superuser", "admin@example.test", "test",
+    )
+    company = Company.objects.create(
+        name="Empresa administrada", slug=f"super-number-{uuid.uuid4().hex[:8]}",
+        billing_status=Company.BillingStatus.LEGACY,
+    )
+    BillingCustomer.objects.create(user=admin, full_name="Administrador")
+    client.force_login(admin)
+    quota = client.get(reverse("api-billing-quota", args=[company.pk]))
+    assert quota.status_code == 200
+    assert quota.json()["can_purchase"] is True
+    with patch.object(MercadoPagoClient, "request", return_value={
+        "id": "superuser-extra-number-subscription",
+        "init_point": "https://www.mercadopago.com.br/subscriptions/checkout?preapproval_id=superuser-extra-number-subscription",
+    }) as provider:
+        response = client.post(
+            reverse("api-billing-extra-number", args=[company.pk]), {},
+            HTTP_IDEMPOTENCY_KEY="superuser-number-1",
+        )
+    assert response.status_code == 201, response.json()
+    checkout = BillingCheckout.objects.get(pk=response.json()["id"])
+    assert checkout.status == BillingCheckout.Status.PENDING
+    assert provider.call_count == 1
+    checkout.status = BillingCheckout.Status.PAID
+    checkout.save(update_fields=["status"])
+    subscriptions = client.get(reverse("api-billing-subscriptions"))
+    assert subscriptions.status_code == 200
+    assert str(checkout.pk) in [item["id"] for item in subscriptions.json()]
+    with patch("saas.billing_api.cancel_subscription_at_period_end", return_value=checkout) as cancel:
+        assert client.post(reverse("api-billing-subscription-cancel", args=[checkout.pk])).status_code == 200
+    cancel.assert_called_once_with(checkout)
+
+
 def test_legacy_numbers_are_preserved_but_new_slots_require_payment(mp_settings):
     from django.apps import apps
     from importlib import import_module

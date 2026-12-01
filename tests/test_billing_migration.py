@@ -13,7 +13,7 @@ from saas.models import BillingCheckout, BillingCustomer, BillingEvent, Company,
 @pytest.mark.django_db(transaction=True)
 def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
     before = ("saas", "0027_mercado_pago_checkout")
-    latest = ("saas", "0032_legacy_number_allowance")
+    latest = ("saas", "0033_order_notification_preference")
     executor = MigrationExecutor(connection)
     executor.migrate([before])
     historical = executor.loader.project_state([before]).apps
@@ -62,7 +62,7 @@ def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
 @pytest.mark.django_db(transaction=True)
 def test_new_migration_links_existing_numbers_to_default_unit():
     before = ("saas", "0030_remove_old_billing_profile")
-    latest = ("saas", "0032_legacy_number_allowance")
+    latest = ("saas", "0033_order_notification_preference")
     executor = MigrationExecutor(connection)
     executor.migrate([before])
     historical = executor.loader.project_state([before]).apps
