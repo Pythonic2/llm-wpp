@@ -109,6 +109,23 @@ def test_user_admin_skips_ambiguous_and_non_owner_users(client, tenant_data):
     assert other_company.trial_expires_at is None
 
 
+def test_user_admin_does_not_grant_trial_to_archived_company(client, tenant_data):
+    user = tenant_data["user"]
+    company = tenant_data["company"]
+    Membership.objects.filter(user=user, company=company).update(role=Membership.Role.OWNER)
+    company.archived_at = timezone.now()
+    company.save(update_fields=["archived_at"])
+    superuser = get_user_model().objects.create_superuser("trial-admin-archived", password="test")
+    client.force_login(superuser)
+    response = client.post(
+        reverse("admin:auth_user_changelist"),
+        {"action": "grant_trial_7", "_selected_action": [str(user.pk)]},
+    )
+    assert response.status_code == 302
+    company.refresh_from_db()
+    assert company.trial_expires_at is None
+
+
 def test_staff_cannot_grant_trial_through_user_admin(client, tenant_data):
     owner = tenant_data["user"]
     company = tenant_data["company"]

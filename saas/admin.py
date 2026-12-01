@@ -200,7 +200,7 @@ class GestTechUserAdmin(DjangoUserAdmin):
         user_ids = list(queryset.values_list("pk", flat=True))
         companies_by_user = {user_id: set() for user_id in user_ids}
         for user_id, company_id in Membership.objects.filter(
-            user_id__in=user_ids, role=Membership.Role.OWNER,
+            user_id__in=user_ids, role=Membership.Role.OWNER, company__archived_at__isnull=True,
         ).values_list("user_id", "company_id"):
             companies_by_user[user_id].add(company_id)
         company_ids = {next(iter(companies)) for companies in companies_by_user.values() if len(companies) == 1}
@@ -212,7 +212,7 @@ class GestTechUserAdmin(DjangoUserAdmin):
         if skipped:
             self.message_user(
                 request,
-                f"{skipped} usuário(s) ignorado(s): selecione a empresa no Admin de Empresas quando não houver exatamente uma empresa própria.",
+                f"{skipped} usuário(s) ignorado(s): selecione a empresa no Admin de Empresas quando não houver exatamente uma empresa própria não arquivada.",
                 messages.WARNING,
             )
 
