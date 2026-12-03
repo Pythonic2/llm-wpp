@@ -13,7 +13,7 @@ from saas.models import BillingCheckout, BillingCustomer, BillingEvent, Company,
 @pytest.mark.django_db(transaction=True)
 def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
     before = ("saas", "0027_mercado_pago_checkout")
-    latest = ("saas", "0034_billingcheckout_asaas_checkout_id_and_more")
+    latest = ("saas", "0036_asaas_only")
     executor = MigrationExecutor(connection)
     executor.migrate([before])
     historical = executor.loader.project_state([before]).apps
@@ -62,7 +62,7 @@ def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
 @pytest.mark.django_db(transaction=True)
 def test_new_migration_links_existing_numbers_to_default_unit():
     before = ("saas", "0030_remove_old_billing_profile")
-    latest = ("saas", "0034_billingcheckout_asaas_checkout_id_and_more")
+    latest = ("saas", "0036_asaas_only")
     executor = MigrationExecutor(connection)
     executor.migrate([before])
     historical = executor.loader.project_state([before]).apps
@@ -76,5 +76,37 @@ def test_new_migration_links_existing_numbers_to_default_unit():
     try:
         MigrationExecutor(connection).migrate([latest])
         assert WhatsAppNumber.objects.get(pk=number.pk).business_unit_id == unit.pk
+    finally:
+        MigrationExecutor(connection).migrate([latest])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_asaas_only_migration_removes_unpaid_legacy_and_fails_for_paid():
+    before = ("saas", "0034_billingcheckout_asaas_checkout_id_and_more")
+    latest = ("saas", "0036_asaas_only")
+    MigrationExecutor(connection).migrate([before])
+    historical = MigrationExecutor(connection).loader.project_state([before]).apps
+    User = historical.get_model(*settings.AUTH_USER_MODEL.split("."))
+    OldCompany = historical.get_model("saas", "Company")
+    Checkout = historical.get_model("saas", "BillingCheckout")
+    user = User.objects.create(username="migration-legacy-user")
+    company = OldCompany.objects.create(name="Legado", slug="legacy-mp-migration")
+    pending = Checkout.objects.create(
+        user=user, company=company, kind="first_company", status="pending",
+        amount=Decimal("149.90"), provider="mercado_pago", payment_environment="production",
+    )
+    paid = Checkout.objects.create(
+        user=user, company=company, kind="extra_number", status="paid",
+        amount=Decimal("29.90"), provider="mercado_pago", payment_environment="production",
+        last_payment_id="payment-present",
+    )
+    try:
+        with pytest.raises(RuntimeError, match="estado inesperado"):
+            MigrationExecutor(connection).migrate([latest])
+        assert Checkout.objects.filter(pk=pending.pk).exists()
+        Checkout.objects.filter(pk=paid.pk).delete()
+        MigrationExecutor(connection).migrate([latest])
+        assert not BillingCheckout.objects.filter(pk=pending.pk).exists()
+        assert BillingCheckout._meta.get_field("provider").default == "asaas"
     finally:
         MigrationExecutor(connection).migrate([latest])

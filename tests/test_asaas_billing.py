@@ -22,7 +22,6 @@ WEBHOOK_TOKEN = "local-test-webhook-token-longer-than-32-characters"
 @pytest.fixture
 def asaas_settings(settings):
     settings.DEBUG = True
-    settings.SAAS_BILLING_PROVIDER = "asaas"
     settings.ASAAS_API_KEY = "local-sandbox-token"
     settings.ASAAS_WEBHOOK_AUTH_TOKEN = WEBHOOK_TOKEN
     settings.ASAAS_BASE_URL = "https://api-sandbox.asaas.com/v3"
@@ -100,7 +99,7 @@ def test_asaas_checkout_and_verified_webhook_activate_only_after_provider_paymen
         assert calls.count(("POST", "/checkouts")) == 1
 
 
-def test_admin_superuser_can_bulk_delete_only_after_external_billing_is_closed(tenant_data):
+def test_admin_superuser_can_preview_and_delete_billing_dependents(tenant_data):
     user = get_user_model().objects.create_superuser("root-billing", password="test")
     request = RequestFactory().get("/admin/")
     request.user = user
@@ -111,27 +110,23 @@ def test_admin_superuser_can_bulk_delete_only_after_external_billing_is_closed(t
         status=BillingCheckout.Status.PENDING, amount="149.90", provider=BillingCheckout.Provider.ASAAS,
         asaas_checkout_id=uuid.uuid4(),
     )
-    assert not company_admin.has_delete_permission(request, tenant_data["company"])
-    assert not admin.site._registry[BillingCheckout].has_delete_permission(request, checkout)
-    customer = BillingCustomer.objects.create(user=user, full_name="Root")
-    event = BillingEvent.objects.create(event_id="asaas:admin-test", event_type="CHECKOUT_CREATED", checkout=checkout)
-    assert not admin.site._registry[BillingCustomer].has_delete_permission(request, customer)
-    assert not admin.site._registry[BillingEvent].has_delete_permission(request, event)
-    with patch.object(company_admin, "message_user"):
-        company_admin.delete_queryset(request, Company.objects.filter(pk=tenant_data["company"].pk))
-    assert Company.objects.filter(pk=tenant_data["company"].pk).exists()
-    with patch.object(admin.site._registry[BillingEvent], "message_user"):
-        admin.site._registry[BillingEvent].delete_queryset(request, BillingEvent.objects.filter(pk=event.pk))
-    assert BillingEvent.objects.filter(pk=event.pk).exists()
-    checkout.status = BillingCheckout.Status.CANCELLED
-    checkout.save(update_fields=["status"])
     assert company_admin.has_delete_permission(request, tenant_data["company"])
     assert admin.site._registry[BillingCheckout].has_delete_permission(request, checkout)
+    customer = BillingCustomer.objects.create(user=user, full_name="Root")
+    event = BillingEvent.objects.create(event_id="asaas:admin-test", event_type="CHECKOUT_CREATED", checkout=checkout)
     assert admin.site._registry[BillingCustomer].has_delete_permission(request, customer)
     assert admin.site._registry[BillingEvent].has_delete_permission(request, event)
+    deleted, counts, _, protected = company_admin.get_deleted_objects([tenant_data["company"]], request)
+    assert not protected
+    assert counts
+    assert deleted
+    company_admin.delete_queryset(request, Company.objects.filter(pk=tenant_data["company"].pk))
+    assert not Company.objects.filter(pk=tenant_data["company"].pk).exists()
+    assert not BillingCheckout.objects.filter(pk=checkout.pk).exists()
+    assert not BillingEvent.objects.filter(pk=event.pk).exists()
 
 
-def test_existing_mp_subscription_keeps_access_while_new_number_uses_asaas(client, asaas_settings, tenant_data):
+def test_existing_asaas_subscription_keeps_access_while_new_number_uses_asaas(client, asaas_settings, tenant_data):
     from saas.models import Membership
 
     asaas_settings.ASAAS_BASE_URL = "https://api.asaas.com/v3"
@@ -148,7 +143,7 @@ def test_existing_mp_subscription_keeps_access_while_new_number_uses_asaas(clien
     BillingCheckout.objects.create(
         company=company, user=owner, kind=BillingCheckout.Kind.FIRST_COMPANY,
         status=BillingCheckout.Status.PAID, amount="149.90",
-        provider=BillingCheckout.Provider.MERCADO_PAGO, payment_environment="production",
+        provider=BillingCheckout.Provider.ASAAS, payment_environment="production",
     )
     client.force_login(owner)
     with patch.object(AsaasClient, "request", return_value={"id": CHECKOUT_ID}) as provider:

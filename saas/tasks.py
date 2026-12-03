@@ -222,26 +222,6 @@ def send_warm_follow_up(conversation_id):
 
 
 @shared_task(autoretry_for=(Exception,), retry_backoff=True, max_retries=5)
-def reconcile_mercado_pago_checkout(subscription_id):
-    from .mercado_pago import reconcile
-    return reconcile(subscription_id)
-
-
-@shared_task
-def reconcile_mercado_pago_billing():
-    """Safety net for missed subscription and invoice notifications."""
-    from .models import BillingCheckout
-    from .mercado_pago import mode
-    for subscription_id in BillingCheckout.objects.filter(
-        provider=BillingCheckout.Provider.MERCADO_PAGO,
-        payment_environment=mode(),
-        status__in=[BillingCheckout.Status.PAID, BillingCheckout.Status.PENDING],
-        mercado_pago_subscription_id__isnull=False,
-    ).values_list("mercado_pago_subscription_id", flat=True).iterator(chunk_size=200):
-        reconcile_mercado_pago_checkout.delay(subscription_id)
-
-
-@shared_task(autoretry_for=(Exception,), retry_backoff=True, max_retries=5)
 def reconcile_asaas_checkout(checkout_id, event_type="reconcile"):
     from .asaas import reconcile
     return reconcile(checkout_id, event_type=event_type)

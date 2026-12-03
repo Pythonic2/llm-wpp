@@ -37,6 +37,8 @@ def test_superuser_can_view_change_delete_every_saas_model_in_admin(tenant_data)
             assert model_admin.get_form(request).base_fields, model.__name__
     chunk_form = admin.site._registry[KnowledgeChunk].get_form(request)
     assert {"content", "embedding"} <= set(chunk_form.base_fields)
+    company_form = admin.site._registry[Company].get_form(request, tenant_data["company"])
+    assert {"trial_expires_at", "archived_at", "billing_status"} <= set(company_form.base_fields)
 
     staff = get_user_model().objects.create_user("staff-all-permissions", password="test", is_staff=True)
     staff.user_permissions.add(*Permission.objects.filter(content_type__app_label="saas"))
@@ -181,7 +183,8 @@ def test_trial_grant_expires_without_changing_checkout(client, tenant_data, days
 
 
 def test_archive_preserves_sales_and_checkout_and_restore_rechecks_access(client, tenant_data, settings):
-    settings.MERCADO_PAGO_ALLOW_PUBLIC_TEST = True
+    settings.ASAAS_BASE_URL = "https://api-sandbox.asaas.com/v3"
+    settings.DEBUG = True
     company = tenant_data["company"]
     checkout = BillingCheckout.objects.create(
         company=company, user=tenant_data["user"],
@@ -333,7 +336,7 @@ def test_company_admin_blocks_deletion_with_live_subscription(client, tenant_dat
     BillingCheckout.objects.create(
         company=company, user=staff, kind=BillingCheckout.Kind.FIRST_COMPANY,
         amount=Decimal("149.90"), status=BillingCheckout.Status.PAID,
-        mercado_pago_subscription_id="live-subscription-test",
+        asaas_subscription_id="sub_live_subscription_test",
     )
     client.force_login(staff)
     url = reverse("admin:saas_company_delete", args=[company.pk])
@@ -382,3 +385,21 @@ def test_plan_price_requires_reason_and_superuser(client, tenant_data):
     plan.refresh_from_db()
     assert plan.additional_whatsapp_monthly_price == Decimal("29.90")
     assert not PlanPriceRevision.objects.exists()
+
+
+def test_plan_deletion_previews_protected_companies(client, tenant_data):
+    plan = tenant_data["company"].plan
+    superuser = get_user_model().objects.create_superuser("protected-preview", password="test")
+    client.force_login(superuser)
+    request = RequestFactory().get("/admin/")
+    request.user = superuser
+    plan_admin = admin.site._registry[type(plan)]
+    assert plan_admin.has_delete_permission(request, plan)
+    _, _, _, protected = plan_admin.get_deleted_objects([plan], request)
+    assert protected
+    url = reverse("admin:saas_planversion_delete", args=[plan.pk])
+    preview = client.get(url)
+    assert preview.status_code == 200
+    assert tenant_data["company"].name in preview.content.decode()
+    assert client.post(url, {"post": "yes"}).status_code == 200
+    assert type(plan).objects.filter(pk=plan.pk).exists()

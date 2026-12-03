@@ -806,7 +806,6 @@ class BillingCustomer(models.Model):
 
 class BillingCheckout(models.Model):
     class Provider(models.TextChoices):
-        MERCADO_PAGO = "mercado_pago", "Mercado Pago"
         ASAAS = "asaas", "Asaas"
 
     class Kind(models.TextChoices):
@@ -831,12 +830,11 @@ class BillingCheckout(models.Model):
     kind = models.CharField(max_length=16, choices=Kind.choices)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
     amount = models.DecimalField(max_digits=8, decimal_places=2)
-    provider = models.CharField(max_length=16, choices=Provider.choices, default=Provider.MERCADO_PAGO)
+    provider = models.CharField(max_length=16, choices=Provider.choices, default=Provider.ASAAS)
     payment_environment = models.CharField(max_length=10, default="sandbox")
     request_key = models.CharField(max_length=128, blank=True)
     request_hash = models.CharField(max_length=64, blank=True)
     status_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
-    mercado_pago_subscription_id = models.CharField(max_length=80, null=True, blank=True, unique=True)
     asaas_checkout_id = models.CharField(max_length=80, null=True, blank=True, unique=True)
     asaas_subscription_id = models.CharField(max_length=80, null=True, blank=True, unique=True)
     last_payment_id = models.CharField(max_length=80, blank=True)

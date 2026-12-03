@@ -150,12 +150,6 @@ WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN", "")
 META_APP_ID = os.getenv("META_APP_ID", "")
 META_EMBEDDED_SIGNUP_CONFIG_ID = os.getenv("META_EMBEDDED_SIGNUP_CONFIG_ID", "")
 WHATSAPP_TOKEN_ENCRYPTION_KEY = os.getenv("WHATSAPP_TOKEN_ENCRYPTION_KEY", "")
-MERCADO_PAGO_ACCESS_TOKEN = os.getenv("MERCADO_PAGO_ACCESS_TOKEN", "")
-MERCADO_PAGO_WEBHOOK_SECRET = os.getenv("MERCADO_PAGO_WEBHOOK_SECRET", "")
-MERCADO_PAGO_MODE = os.getenv("MERCADO_PAGO_MODE", "test").strip().lower()
-MERCADO_PAGO_ALLOW_PRODUCTION = env_bool("MERCADO_PAGO_ALLOW_PRODUCTION")
-MERCADO_PAGO_ALLOW_PUBLIC_TEST = env_bool("MERCADO_PAGO_ALLOW_PUBLIC_TEST")
-SAAS_BILLING_PROVIDER = os.getenv("SAAS_BILLING_PROVIDER", "mercado_pago").strip().lower()
 ASAAS_API_KEY = os.getenv("ASAAS_API_KEY", "")
 ASAAS_WEBHOOK_AUTH_TOKEN = os.getenv("ASAAS_WEBHOOK_AUTH_TOKEN", "")
 ASAAS_BASE_URL = os.getenv("ASAAS_BASE_URL", "https://api-sandbox.asaas.com/v3").rstrip("/")
@@ -172,10 +166,6 @@ CELERY_BEAT_SCHEDULE = {
     "scan-warm-follow-ups": {
         "task": "saas.tasks.scan_warm_follow_ups",
         "schedule": 10 * 60,
-    },
-    "reconcile-mercado-pago-billing-daily": {
-        "task": "saas.tasks.reconcile_mercado_pago_billing",
-        "schedule": 24 * 60 * 60,
     },
     "reconcile-asaas-billing-daily": {
         "task": "saas.tasks.reconcile_asaas_billing",

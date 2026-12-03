@@ -1,4 +1,4 @@
-"""Entitlements and tenant boundaries for Mercado Pago subscriptions."""
+"""Entitlements and tenant boundaries for Asaas subscriptions."""
 
 from datetime import timedelta
 from decimal import Decimal
@@ -29,8 +29,8 @@ def test_number_access_uses_current_database_state(tenant_data):
 
 
 def test_paid_access_requires_matching_environment_and_is_company_scoped(tenant_data, settings):
-    settings.MERCADO_PAGO_MODE = "test"
-    settings.MERCADO_PAGO_ALLOW_PUBLIC_TEST = True
+    settings.ASAAS_BASE_URL = "https://api-sandbox.asaas.com/v3"
+    settings.DEBUG = True
     company, other = tenant_data["company"], tenant_data["company_b"]
     company.billing_status = Company.BillingStatus.ACTIVE
     other.billing_status = Company.BillingStatus.ACTIVE
@@ -47,8 +47,8 @@ def test_paid_access_requires_matching_environment_and_is_company_scoped(tenant_
 
 
 def test_paid_number_slots_belong_only_to_their_company(tenant_data, settings):
-    settings.MERCADO_PAGO_MODE = "test"
-    settings.MERCADO_PAGO_ALLOW_PUBLIC_TEST = True
+    settings.ASAAS_BASE_URL = "https://api-sandbox.asaas.com/v3"
+    settings.DEBUG = True
     company, other = tenant_data["company"], tenant_data["company_b"]
     company.billing_status = other.billing_status = Company.BillingStatus.ACTIVE
     company.save(update_fields=["billing_status"])
@@ -71,8 +71,8 @@ def test_paid_number_slots_belong_only_to_their_company(tenant_data, settings):
 
 
 def test_overdue_grace_period_and_cancelled_access_expire(tenant_data, settings):
-    settings.MERCADO_PAGO_MODE = "test"
-    settings.MERCADO_PAGO_ALLOW_PUBLIC_TEST = True
+    settings.ASAAS_BASE_URL = "https://api-sandbox.asaas.com/v3"
+    settings.DEBUG = True
     company = tenant_data["company"]
     company.billing_status = Company.BillingStatus.ACTIVE
     company.save(update_fields=["billing_status"])
@@ -94,8 +94,7 @@ def test_overdue_grace_period_and_cancelled_access_expire(tenant_data, settings)
 
 
 def test_test_payment_never_entitles_public_production(tenant_data, settings):
-    settings.MERCADO_PAGO_MODE = "test"
-    settings.MERCADO_PAGO_ALLOW_PUBLIC_TEST = False
+    settings.ASAAS_BASE_URL = "https://api-sandbox.asaas.com/v3"
     settings.DEBUG = False
     company = tenant_data["company"]
     company.billing_status = Company.BillingStatus.ACTIVE
