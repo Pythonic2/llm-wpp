@@ -96,8 +96,6 @@ class CompanyAdmin(admin.ModelAdmin):
     def has_delete_permission(self, request, obj=None):
         if not super().has_delete_permission(request, obj):
             return False
-        if request.user.is_superuser:
-            return True
         if not request.user.is_superuser:
             scope = Membership.objects.filter(user=request.user, role__in=(Membership.Role.OWNER, Membership.Role.ADMIN))
             if obj is not None:
@@ -263,21 +261,41 @@ class BillingAuditAdmin(admin.ModelAdmin):
     def has_delete_permission(self, request, obj=None):
         return request.user.is_superuser and super().has_delete_permission(request, obj)
 
+    def delete_queryset(self, request, queryset):
+        allowed = [obj.pk for obj in queryset if self.has_delete_permission(request, obj)]
+        skipped = queryset.count() - len(allowed)
+        if skipped:
+            self.message_user(request, f"{skipped} registro(s) com cobrança Asaas aberta não foram excluídos.", messages.WARNING)
+        super().delete_queryset(request, queryset.filter(pk__in=allowed))
+
 @admin.register(BillingCheckout)
 class BillingCheckoutAdmin(BillingAuditAdmin):
     list_display = ("id", "company", "user", "kind", "status", "provider", "payment_environment", "created_at")
     list_filter = ("kind", "status", "provider", "payment_environment")
     search_fields = ("company__name", "user__email", "asaas_checkout_id", "asaas_subscription_id")
 
+    def has_delete_permission(self, request, obj=None):
+        return super().has_delete_permission(request, obj) and (obj is None or not _external_billing_open(obj))
+
 @admin.register(BillingCustomer)
 class BillingCustomerAdmin(BillingAuditAdmin):
     list_display = ("user", "email_verified_at", "created_at")
     search_fields = ("user__email",)
 
+    def has_delete_permission(self, request, obj=None):
+        return super().has_delete_permission(request, obj) and (obj is None or not any(
+            _external_billing_open(checkout) for checkout in obj.user.billing_checkouts.all()
+        ))
+
 @admin.register(BillingEvent)
 class BillingEventAdmin(BillingAuditAdmin):
     list_display = ("event_id", "event_type", "checkout", "received_at")
     search_fields = ("event_id", "checkout__id")
+
+    def has_delete_permission(self, request, obj=None):
+        return super().has_delete_permission(request, obj) and (
+            obj is None or obj.checkout is None or not _external_billing_open(obj.checkout)
+        )
 
 @admin.register(Sale)
 class SaleAdmin(BillingAuditAdmin):

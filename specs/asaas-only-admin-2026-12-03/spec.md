@@ -4,7 +4,7 @@
 
 - Em 03/12/2026, após a limpeza manual feita durante a sessão, o Neon contém um checkout Mercado Pago em `pending`, sem ID nem data de pagamento; a assinatura externa está `pending` e a busca de pagamentos por referência retornou zero. A conta Asaas está `APPROVED`, sem assinaturas nem pagamentos.
 - O usuário afirma que não há cobranças ou assinaturas reais e autoriza a troca integral. O único checkout legado pode ser removido após backup novo e verificação final. Migrations históricas permanecem para permitir instalações novas e upgrades; não há rota, tarefa, configuração ou código operacional do Mercado Pago na versão final.
-- O Admin deve cobrir **todos os modelos de negócio**. Para superusuário, qualquer registro pode ser visto, editado e ter a exclusão solicitada. A tela de confirmação mostra os registros dependentes; relações `PROTECT` e `RESTRICT` exigem excluir dependentes antes do registro principal. Tabelas internas do Django ficam fora do escopo, conforme escolha do usuário.
+- O Admin deve cobrir **todos os modelos de negócio**. Para superusuário, qualquer registro pode ser visto e editado; a exclusão de registros com cobrança externa aberta fica disponível após o cancelamento, conforme autorização do usuário. A tela de confirmação mostra os registros dependentes; relações `PROTECT` e `RESTRICT` exigem excluir dependentes antes do registro principal. Tabelas internas do Django ficam fora do escopo, conforme escolha do usuário.
 
 ## Cenários e critérios de aceitação
 
@@ -12,7 +12,7 @@
 2. Webhook `/api/webhooks/asaas/` exige token, persiste evento, deduplica efeito e só libera acesso após consulta ao Asaas. Eventos de renovação, atraso, estorno e cancelamento refletem acesso corretamente.
 3. Não há import, rota, tarefa, credencial exigida, variável de Compose ou escolha operacional Mercado Pago. A API pública anuncia apenas Asaas. O frontend não instrui cliente a usar Mercado Pago.
 4. Migration `0035` falha se encontrar checkout Mercado Pago com pagamento, data paga, status inesperado ou assinatura Asaas; remove apenas tentativas legadas confirmadas como não pagas. Migration `0036`, em transação separada, remove a coluna específica do Mercado Pago e define Asaas como padrão.
-5. Todos os modelos do app `saas` aparecem no Admin e superusuário tem permissões de ver, alterar e solicitar exclusão para qualquer objeto. Operador não recebe novos poderes. Campos editáveis de negócio ficam disponíveis ao superusuário; campos gerados pelo banco e IDs imutáveis não entram no formulário.
+5. Todos os modelos do app `saas` aparecem no Admin e superusuário tem permissões de ver, alterar e solicitar exclusão dos objetos sem cobrança externa aberta; checkouts, clientes de cobrança, eventos e empresas com checkout ativo exigem cancelar a cobrança antes. Operador não recebe novos poderes. Campos editáveis de negócio ficam disponíveis ao superusuário; campos gerados pelo banco e IDs imutáveis não entram no formulário.
 6. A exclusão individual e em lote mostra dependências na confirmação; um `PROTECT`/`RESTRICT` impede a exclusão até que os dependentes sejam removidos. Não há exclusão silenciosa em cascata de um plano para empresas.
 7. Segredos ficam em `.env` privado e Portainer; URL de webhook e eventos são conferidos na conta Asaas. Deploy usa imagem por digest após testes, migration, backup e caminho de recuperação.
 

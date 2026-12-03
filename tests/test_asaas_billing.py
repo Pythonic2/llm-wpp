@@ -99,7 +99,7 @@ def test_asaas_checkout_and_verified_webhook_activate_only_after_provider_paymen
         assert calls.count(("POST", "/checkouts")) == 1
 
 
-def test_admin_superuser_can_preview_and_delete_billing_dependents(tenant_data):
+def test_admin_superuser_can_delete_billing_dependents_after_external_billing_closes(client, tenant_data):
     user = get_user_model().objects.create_superuser("root-billing", password="test")
     request = RequestFactory().get("/admin/")
     request.user = user
@@ -110,12 +110,25 @@ def test_admin_superuser_can_preview_and_delete_billing_dependents(tenant_data):
         status=BillingCheckout.Status.PENDING, amount="149.90", provider=BillingCheckout.Provider.ASAAS,
         asaas_checkout_id=uuid.uuid4(),
     )
-    assert company_admin.has_delete_permission(request, tenant_data["company"])
-    assert admin.site._registry[BillingCheckout].has_delete_permission(request, checkout)
+    assert not company_admin.has_delete_permission(request, tenant_data["company"])
+    assert not admin.site._registry[BillingCheckout].has_delete_permission(request, checkout)
     customer = BillingCustomer.objects.create(user=user, full_name="Root")
     event = BillingEvent.objects.create(event_id="asaas:admin-test", event_type="CHECKOUT_CREATED", checkout=checkout)
+    assert not admin.site._registry[BillingCustomer].has_delete_permission(request, customer)
+    assert not admin.site._registry[BillingEvent].has_delete_permission(request, event)
+    client.force_login(user)
+    checkout_delete = reverse("admin:saas_billingcheckout_delete", args=[checkout.pk])
+    assert client.get(checkout_delete).status_code == 403
+    with patch.object(company_admin, "message_user"):
+        company_admin.delete_queryset(request, Company.objects.filter(pk=tenant_data["company"].pk))
+    assert Company.objects.filter(pk=tenant_data["company"].pk).exists()
+    checkout.status = BillingCheckout.Status.CANCELLED
+    checkout.save(update_fields=["status"])
+    assert company_admin.has_delete_permission(request, tenant_data["company"])
+    assert admin.site._registry[BillingCheckout].has_delete_permission(request, checkout)
     assert admin.site._registry[BillingCustomer].has_delete_permission(request, customer)
     assert admin.site._registry[BillingEvent].has_delete_permission(request, event)
+    assert client.get(checkout_delete).status_code == 200
     deleted, counts, _, protected = company_admin.get_deleted_objects([tenant_data["company"]], request)
     assert not protected
     assert counts
