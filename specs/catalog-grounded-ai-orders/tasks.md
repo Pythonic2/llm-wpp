@@ -4,4 +4,4 @@
 - [x] Preservar deduplicação, aprovação e não envio de avisos para sugestões inválidas.
 - [x] Cobrir cenários da spec com testes focados e executar regressão relevante.
 - [x] Revisar isolamento, preços, diff e compatibilidade.
-- [ ] Conferir pré-requisitos de produção, publicar por digest e verificar recuperação.
+- [x] Conferir pré-requisitos de produção, publicar por digest e verificar recuperação.
