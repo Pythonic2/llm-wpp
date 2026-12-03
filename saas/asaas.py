@@ -103,18 +103,25 @@ def _payload(checkout):
 def provision(checkout):
     from .billing import BillingProviderError
 
-    if mode() == "sandbox" and not settings.DEBUG:
+    try:
+        environment = mode()
+    except AsaasError as exc:
+        raise BillingProviderError(str(exc)) from None
+    if environment == "sandbox" and not settings.DEBUG:
         raise BillingProviderError("Cobrança de teste indisponível neste ambiente público.")
     with transaction.atomic():
         checkout = BillingCheckout.objects.select_for_update().get(pk=checkout.pk)
-        if checkout.provider != BillingCheckout.Provider.ASAAS or checkout.payment_environment != mode():
+        if checkout.provider != BillingCheckout.Provider.ASAAS or checkout.payment_environment != environment:
             raise BillingProviderError("Ambiente de pagamento divergente.")
         if checkout.asaas_checkout_id:
             return checkout
         if checkout.checkout_started_at:
             raise BillingProviderError("Compra em conciliação. Contate o suporte.")
-        client = AsaasClient()
-        payload = _payload(checkout)
+        try:
+            client = AsaasClient()
+            payload = _payload(checkout)
+        except AsaasError as exc:
+            raise BillingProviderError(str(exc)) from None
         checkout.checkout_started_at = timezone.now()
         checkout.save(update_fields=["checkout_started_at", "updated_at"])
     try:

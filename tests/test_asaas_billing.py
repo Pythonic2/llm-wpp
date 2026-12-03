@@ -8,7 +8,8 @@ from django.contrib.auth import get_user_model
 from django.test import RequestFactory
 from django.urls import reverse
 
-from saas.asaas import AsaasClient, AsaasError, reconcile
+from saas.asaas import AsaasClient, AsaasError, provision, reconcile
+from saas.billing import BillingProviderError
 from saas.models import BillingCheckout, BillingCustomer, BillingEvent, Company
 
 
@@ -159,3 +160,17 @@ def test_existing_mp_subscription_keeps_access_while_new_number_uses_asaas(clien
     assert new_checkout.payment_environment == "production"
     assert new_checkout.checkout_url.startswith("https://asaas.com/")
     provider.assert_called_once()
+
+
+def test_missing_asaas_key_fails_checkout_without_starting_external_attempt(asaas_settings, tenant_data):
+    asaas_settings.ASAAS_API_KEY = ""
+    checkout = BillingCheckout.objects.create(
+        company=tenant_data["company"], user=tenant_data["user"],
+        kind=BillingCheckout.Kind.FIRST_COMPANY, amount="149.90",
+        provider=BillingCheckout.Provider.ASAAS, payment_environment="sandbox",
+    )
+    with pytest.raises(BillingProviderError, match="não configurada"):
+        provision(checkout)
+    checkout.refresh_from_db()
+    assert checkout.checkout_started_at is None
+    assert checkout.asaas_checkout_id is None
