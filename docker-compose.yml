@@ -11,7 +11,7 @@ services:
       - pi_default
 
   backend:
-    image: "ghcr.io/pythonic2/llm-wpp@sha256:b29f302ef352965803be4f8aaca4cc67e367519caf83749e41b8a59f07e8d96a"
+    image: "ghcr.io/pythonic2/llm-wpp@sha256:242d5b52ecf242d288c4e78f35f6128b58da946c40a7375bd6d8edd1d504248c"
     pull_policy: always
     restart: unless-stopped
     environment:
@@ -100,7 +100,7 @@ services:
       - pi_default
 
   worker:
-    image: "ghcr.io/pythonic2/llm-wpp@sha256:b29f302ef352965803be4f8aaca4cc67e367519caf83749e41b8a59f07e8d96a"
+    image: "ghcr.io/pythonic2/llm-wpp@sha256:242d5b52ecf242d288c4e78f35f6128b58da946c40a7375bd6d8edd1d504248c"
     pull_policy: always
     command: .venv/bin/celery -A gesttech worker -l info --concurrency=${CELERY_CONCURRENCY:-2}
     restart: unless-stopped
