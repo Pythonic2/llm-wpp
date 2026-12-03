@@ -846,7 +846,8 @@ def _send_order_decision_notice(order):
         text = (
             f"Seu pedido {order.pk} foi aprovado e está confirmado pela nossa equipe."
             if order.status == Order.Status.APPROVED else
-            f"Nossa equipe não conseguiu aprovar o pedido {order.pk}. Se desejar, podemos verificar outras opções."
+            "Oi! Conferimos o que você pediu, mas não conseguimos atender essa solicitação. "
+            "Se quiser, podemos ajudar a encontrar outra opção."
         )
         outgoing, _ = Message.objects.get_or_create(
             idempotency_key=f"order-decision:{order.pk}",
@@ -863,8 +864,9 @@ def _send_order_decision_notice(order):
             order.customer_notice_sent_at = outgoing.sent_at
             order.save(update_fields=("customer_notice_status", "customer_notice_error", "customer_notice_sent_at", "updated_at"))
             return order
+        outgoing.text = text
         outgoing.status = Message.Status.PENDING
-        outgoing.save(update_fields=("status",))
+        outgoing.save(update_fields=("text", "status"))
         order.customer_notice_status = Order.CustomerNoticeStatus.SENDING
         order.customer_notice_error = ""
         order.save(update_fields=("customer_notice_status", "customer_notice_error", "updated_at"))

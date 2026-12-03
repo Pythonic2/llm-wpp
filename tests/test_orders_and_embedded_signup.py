@@ -61,6 +61,36 @@ def test_human_approval_is_audited_and_not_repeatable(send, client, tenant_data)
     assert order.customer_notice_status == Order.CustomerNoticeStatus.SENT
     assert client.post(url).status_code == 400
     send.assert_called_once()
+    assert send.call_args.args[2] == f"Seu pedido {order.pk} foi aprovado e está confirmado pela nossa equipe."
+
+
+@pytest.mark.django_db
+@patch("saas.api.send_whatsapp_text", return_value="wamid.rejected")
+def test_rejection_notice_uses_customer_language_without_internal_id(send, client, tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.rejection-inbound", direction=Message.Direction.INBOUND,
+        text="Quero comprar", sent_at=timezone.now(),
+    )
+    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"])
+    client.force_login(tenant_data["user"])
+    url = reverse("api-order-decision", args=[tenant_data["company"].pk, order.pk, "reject"])
+    response = client.post(url)
+
+    assert response.status_code == 200
+    order.refresh_from_db()
+    assert order.status == Order.Status.REJECTED
+    assert order.customer_notice_status == Order.CustomerNoticeStatus.SENT
+    text = send.call_args.args[2]
+    assert text == (
+        "Oi! Conferimos o que você pediu, mas não conseguimos atender essa solicitação. "
+        "Se quiser, podemos ajudar a encontrar outra opção."
+    )
+    assert str(order.pk) not in text
+    assert "aprovar" not in text
+    assert Message.objects.get(idempotency_key=f"order-decision:{order.pk}").text == text
+    assert client.post(url).status_code == 400
+    send.assert_called_once()
 
 
 @pytest.mark.django_db
@@ -99,6 +129,37 @@ def test_order_notice_definitive_failure_can_be_retried_without_new_message(send
     retry = client.post(reverse("api-order-decision", args=[*base, "notify"]))
     assert retry.status_code == 200
     assert retry.json()["customer_notice_status"] == Order.CustomerNoticeStatus.SENT
+    assert Message.objects.filter(idempotency_key=f"order-decision:{order.pk}").count() == 1
+    assert Message.objects.get(idempotency_key=f"order-decision:{order.pk}").text == send.call_args.args[2]
+
+
+@pytest.mark.django_db
+@patch("saas.api.send_whatsapp_text")
+def test_rejected_notice_retry_updates_legacy_text_without_duplicate(send, client, tenant_data):
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.rejection-retry-inbound", direction=Message.Direction.INBOUND,
+        sent_at=timezone.now(),
+    )
+    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"])
+    send.side_effect = [httpx.HTTPStatusError(
+        "Meta rejected", request=httpx.Request("POST", "https://graph.facebook.com"),
+        response=httpx.Response(400),
+    ), "wamid.rejection-retry"]
+    client.force_login(tenant_data["user"])
+    base = [tenant_data["company"].pk, order.pk]
+    first = client.post(reverse("api-order-decision", args=[*base, "reject"]))
+    assert first.json()["customer_notice_status"] == Order.CustomerNoticeStatus.FAILED
+    Message.objects.filter(idempotency_key=f"order-decision:{order.pk}").update(
+        text=f"Nossa equipe não conseguiu aprovar o pedido {order.pk}."
+    )
+
+    retry = client.post(reverse("api-order-decision", args=[*base, "notify"]))
+    assert retry.status_code == 200
+    assert retry.json()["customer_notice_status"] == Order.CustomerNoticeStatus.SENT
+    text = send.call_args.args[2]
+    assert str(order.pk) not in text
+    assert Message.objects.get(idempotency_key=f"order-decision:{order.pk}").text == text
     assert Message.objects.filter(idempotency_key=f"order-decision:{order.pk}").count() == 1
 
 
