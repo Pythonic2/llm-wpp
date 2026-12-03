@@ -7,5 +7,5 @@
 - [x] Implementar retirada operacional do Mercado Pago e migrations de limpeza restrita.
 - [x] Ajustar Admin e testar cada modelo/registro representativo.
 - [x] Revisar webhook, compra, cancelamento e segurança Asaas; testes completos.
-- [ ] Configurar Portainer sem expor tokens; webhook Asaas já atualizado.
-- [ ] Publicar imagens por digest, validar saúde e registrar recuperação.
+- [x] Configurar Portainer sem expor tokens; webhook Asaas atualizado.
+- [x] Publicar imagens por digest, validar saúde e registrar recuperação.
