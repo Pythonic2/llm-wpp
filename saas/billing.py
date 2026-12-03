@@ -18,12 +18,28 @@ class BillingProviderError(Exception):
         self.error_codes = tuple(error_codes)
 
 
+def active_provider():
+    if settings.SAAS_BILLING_PROVIDER == "asaas":
+        return BillingCheckout.Provider.ASAAS
+    if settings.SAAS_BILLING_PROVIDER == "mercado_pago":
+        return BillingCheckout.Provider.MERCADO_PAGO
+    raise BillingProviderError("Provedor de cobrança inválido.")
+
+
 def active_environment():
+    if active_provider() == BillingCheckout.Provider.ASAAS:
+        from .asaas import mode
+        return mode()
     from .mercado_pago import mode
     return mode()
 
 
 def entitled_environment_q():
+    if active_provider() == BillingCheckout.Provider.ASAAS:
+        current = Q(provider=BillingCheckout.Provider.ASAAS, payment_environment=active_environment())
+        if active_environment() == "production":
+            current |= Q(provider=BillingCheckout.Provider.MERCADO_PAGO, payment_environment="production")
+        return current
     if settings.MERCADO_PAGO_MODE == "production":
         return Q(provider=BillingCheckout.Provider.MERCADO_PAGO, payment_environment="production")
     if settings.DEBUG or settings.MERCADO_PAGO_ALLOW_PUBLIC_TEST:
@@ -36,6 +52,9 @@ def checkout_link(checkout):
 
 
 def provision_checkout(checkout):
+    if checkout.provider == BillingCheckout.Provider.ASAAS:
+        from .asaas import provision
+        return provision(checkout)
     from .mercado_pago import provision
     return provision(checkout)
 
@@ -152,6 +171,9 @@ def accessible_companies():
 
 
 def cancel_subscription_at_period_end(checkout):
+    if checkout.provider == BillingCheckout.Provider.ASAAS:
+        from .asaas import cancel
+        return cancel(checkout)
     from .mercado_pago import cancel
     return cancel(checkout)
 

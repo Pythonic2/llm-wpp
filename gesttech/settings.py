@@ -155,6 +155,11 @@ MERCADO_PAGO_WEBHOOK_SECRET = os.getenv("MERCADO_PAGO_WEBHOOK_SECRET", "")
 MERCADO_PAGO_MODE = os.getenv("MERCADO_PAGO_MODE", "test").strip().lower()
 MERCADO_PAGO_ALLOW_PRODUCTION = env_bool("MERCADO_PAGO_ALLOW_PRODUCTION")
 MERCADO_PAGO_ALLOW_PUBLIC_TEST = env_bool("MERCADO_PAGO_ALLOW_PUBLIC_TEST")
+SAAS_BILLING_PROVIDER = os.getenv("SAAS_BILLING_PROVIDER", "mercado_pago").strip().lower()
+ASAAS_API_KEY = os.getenv("ASAAS_API_KEY", "")
+ASAAS_WEBHOOK_AUTH_TOKEN = os.getenv("ASAAS_WEBHOOK_AUTH_TOKEN", "")
+ASAAS_BASE_URL = os.getenv("ASAAS_BASE_URL", "https://api-sandbox.asaas.com/v3").rstrip("/")
+ASAAS_ALLOW_PRODUCTION = env_bool("ASAAS_ALLOW_PRODUCTION")
 GESTTECH_PUBLIC_URL = os.getenv("GESTTECH_PUBLIC_URL", "http://localhost:5173" if DEBUG else "")
 GESTTECH_FROM_EMAIL = os.getenv("GESTTECH_FROM_EMAIL", "")
 EMAIL_HOST = os.getenv("EMAIL_HOST", "localhost")
@@ -170,6 +175,10 @@ CELERY_BEAT_SCHEDULE = {
     },
     "reconcile-mercado-pago-billing-daily": {
         "task": "saas.tasks.reconcile_mercado_pago_billing",
+        "schedule": 24 * 60 * 60,
+    },
+    "reconcile-asaas-billing-daily": {
+        "task": "saas.tasks.reconcile_asaas_billing",
         "schedule": 24 * 60 * 60,
     },
 }

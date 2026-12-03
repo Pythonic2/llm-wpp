@@ -241,6 +241,25 @@ def reconcile_mercado_pago_billing():
         reconcile_mercado_pago_checkout.delay(subscription_id)
 
 
+@shared_task(autoretry_for=(Exception,), retry_backoff=True, max_retries=5)
+def reconcile_asaas_checkout(checkout_id, event_type="reconcile"):
+    from .asaas import reconcile
+    return reconcile(checkout_id, event_type=event_type)
+
+
+@shared_task
+def reconcile_asaas_billing():
+    from .models import BillingCheckout
+    from .asaas import mode
+    for checkout_id in BillingCheckout.objects.filter(
+        provider=BillingCheckout.Provider.ASAAS,
+        payment_environment=mode(),
+        status__in=[BillingCheckout.Status.PAID, BillingCheckout.Status.PENDING, BillingCheckout.Status.REVIEW],
+        asaas_checkout_id__isnull=False,
+    ).values_list("pk", flat=True).iterator(chunk_size=200):
+        reconcile_asaas_checkout.delay(str(checkout_id))
+
+
 @shared_task(autoretry_for=(Exception,), retry_backoff=True, max_retries=3)
 def process_coexistence_history(batch_id):
     with transaction.atomic():
