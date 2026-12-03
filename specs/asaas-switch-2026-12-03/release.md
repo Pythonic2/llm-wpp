@@ -2,8 +2,8 @@
 
 ## Preparado
 
-- Backend commit local `91ccc0b`; frontend commit local `8cc6d1a`. Nenhum push ou deploy desta alteração foi feito até este registro.
-- Backend: 209 testes passaram no PostgreSQL local; testes direcionados adicionais da transição passaram. `manage.py check`, `makemigrations --check --dry-run` e `docker compose -f docker-compose.yml config -q` passaram.
+- Backend commit local `2b89f0e` e documentação operacional posterior; frontend commit local `8cc6d1a`. Nenhum push ou deploy desta alteração foi feito até este registro.
+- Backend: 211 testes passaram no PostgreSQL local. `manage.py check`, `makemigrations --check --dry-run` e `docker compose -f docker-compose.yml config -q` passaram.
 - Frontend: 54 testes passaram e a build de produção passou.
 - Neon respondeu a `SELECT 1`; última migration aplicada `saas.0033_order_notification_preference`; nova migration `0034` é aditiva.
 - Backup `gesttech-asaas-prechange-20261203.dump` em `/home/pi/gesttech-release-20261127/backup/`, tamanho 581636 bytes, SHA-256 `7945cbb17c3cfdc77ed0c676cd14c5497a8352e39e40ed378d7ab57681c36bd0`, permissão 600. Arquivo passou por `pg_restore --list` e leitura completa.
