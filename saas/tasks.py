@@ -5,7 +5,6 @@ import mimetypes
 import re
 import unicodedata
 from datetime import datetime, time, timedelta
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -17,7 +16,7 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 from redis.exceptions import LockError
 
-from .models import CoexistenceWebhookBatch, Company, Conversation, FollowUpAttempt, KnowledgeChunk, KnowledgeDocument, MediaAsset, Message, Order
+from .models import BusinessUnit, CatalogItem, CoexistenceWebhookBatch, Company, Conversation, FollowUpAttempt, KnowledgeChunk, KnowledgeDocument, MediaAsset, Message, Order
 from .coexistence import process_app_history
 from .services import (
     answer_with_rag,
@@ -45,16 +44,72 @@ def is_explicit_order_request(text):
     """Require a clear customer action before trusting an AI order suggestion."""
     normalized = unicodedata.normalize("NFKD", (text or "").casefold())
     normalized = "".join(char for char in normalized if not unicodedata.combining(char))
-    if re.search(r"\b(?:nao|nunca|jamais)\s+(?:quero|vou|posso|faca|registre|anote|separe)\s+(?:comprar|pedir|encomendar|reservar|fechar|fazer|pedido)\b", normalized):
+    if re.search(r"\b(?:nao|nunca|jamais)\s+(?:quero|vou|posso|faca|registre|anote|separe)\s+(?:comprar|pedir|encomendar|reservar|fechar|contratar|fazer|pedido)\b", normalized):
         return False
     return bool(re.search(
         r"\b(?:quero|gostaria de|vou|vamos|preciso|pode|podem)\s+"
-        r"(?:mesmo\s+)?(?:comprar|pedir|encomendar|reservar|fechar|fazer\s+(?:(?:o|um|meu)\s+)?pedido)\b"
+        r"(?:mesmo\s+)?(?:comprar|pedir|encomendar|reservar|fechar|contratar|fazer\s+(?:(?:o|um|meu)\s+)?pedido)\b"
         r"|\b(?:faca|registre|anote|separe)\s+(?:o\s+|meu\s+|um\s+)?pedido\b"
         r"|(?:^|[.!?]\s*)(?:pedido|encomenda|reserva)\s+de\b"
         r"|\bsolicitacao\s+de\s+(?:compra|pedido)\s+de\b",
         normalized,
     ))
+
+
+def _normalized_catalog_name(value):
+    decomposed = unicodedata.normalize("NFKD", value.casefold())
+    unaccented = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return " ".join(re.split(r"[\W_]+", unaccented)).strip()
+
+
+def _catalog_order_items(conversation, source, items):
+    """Accept only unambiguous active catalog items named in the customer's request."""
+    if not isinstance(items, list) or not items:
+        return None
+    unit_filter = {"pk": conversation.business_unit_id} if conversation.business_unit_id else {"is_default": True}
+    unit = BusinessUnit.objects.select_for_update().filter(
+        company_id=conversation.company_id, is_active=True, **unit_filter,
+    ).first()
+    if unit is None:
+        return None
+
+    names = {}
+    for item_id, name in CatalogItem.objects.filter(
+        company_id=conversation.company_id, business_unit_id=unit.pk, is_active=True,
+    ).values_list("pk", "name").iterator(chunk_size=200):
+        names.setdefault(_normalized_catalog_name(name), []).append(item_id)
+
+    source_text = f" {_normalized_catalog_name(source.text)} "
+    selected = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            return None
+        name = _normalized_catalog_name(item["name"])
+        matches = names.get(name, [])
+        if not name or len(matches) != 1 or matches[0] in seen or f" {name} " not in source_text:
+            return None
+        seen.add(matches[0])
+        selected.append((matches[0], name, item))
+
+    locked = {
+        item.pk: item for item in CatalogItem.objects.select_for_update().filter(
+            pk__in=seen, company_id=conversation.company_id,
+            business_unit_id=unit.pk, is_active=True,
+        )
+    }
+    if len(locked) != len(selected):
+        return None
+    canonical = []
+    for item_id, name, proposed in selected:
+        item = locked[item_id]
+        if _normalized_catalog_name(item.name) != name:
+            return None
+        canonical.append({
+            "catalog_item_id": str(item.pk), "name": item.name,
+            "quantity": str(proposed.get("quantity") or "")[:100], "unit_price": None,
+        })
+    return unit.pk, canonical
 
 
 @shared_task
@@ -292,19 +347,19 @@ def analyze_conversation(conversation_id):
                 and isinstance(items, list) and any(isinstance(item, dict) and str(item.get("name", "")).strip() for item in items)
                 and not pending_exists and is_new_request
             ):
-                try:
-                    raw_total = order_data.get("total")
-                    total = None if raw_total in (None, "") else Decimal(str(raw_total))
-                except (InvalidOperation, TypeError, ValueError):
-                    total = None
+                catalog_order = _catalog_order_items(conversation, source, items)
+            else:
+                catalog_order = None
+            if catalog_order is not None:
+                unit_id, canonical_items = catalog_order
                 order, created = Order.objects.get_or_create(
                     company=conversation.company,
                     conversation=conversation,
                     source_message=source,
                     defaults={
-                        "business_unit_id": conversation.business_unit_id,
-                        "items": order_data.get("items", []),
-                        "total": total,
+                        "business_unit_id": unit_id,
+                        "items": canonical_items,
+                        "total": None,
                         "requested_for": order_data.get("requested_for", ""),
                         "notes": order_data.get("notes", ""),
                         "summary": order_data.get("summary", "") or analysis["summary"],

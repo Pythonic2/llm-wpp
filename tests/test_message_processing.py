@@ -3,7 +3,7 @@ from django.utils import timezone
 
 import pytest
 
-from saas.models import Conversation, Message, Order
+from saas.models import BusinessUnit, CatalogItem, Conversation, Message, Order
 from saas.tasks import analyze_conversation, answer_inbound_message, notify_hot_lead, notify_pending_order
 from saas.tasks import is_explicit_payment_receipt
 
@@ -20,6 +20,16 @@ def inbound(tenant_data, external_id="wamid.in", text="Olá"):
         message_type="text",
         text=text,
         ai_status=Message.AIStatus.QUEUED,
+    )
+
+
+def catalog_item(tenant_data, name, **kwargs):
+    company = kwargs.pop("company", tenant_data["company"])
+    unit = kwargs.pop("business_unit", company.business_units.get(is_default=True))
+    kind = kwargs.pop("kind", CatalogItem.Kind.PRODUCT)
+    return CatalogItem.objects.create(
+        company=company, business_unit=unit, name=name,
+        kind=kind, **kwargs,
     )
 
 
@@ -104,6 +114,7 @@ def test_sales_analysis_updates_follow_up(analysis, tenant_data):
 def test_order_analysis_deduplicates_by_request_message_after_rejection(
     analysis, notify, tenant_data, django_capture_on_commit_callbacks,
 ):
+    catalog_item(tenant_data, "Leite")
     first = inbound(tenant_data, "wamid.order.first", "Quero comprar um leite")
     analysis.return_value = {
         "temperature": "hot", "score": 90, "summary": "Cliente fez um pedido.",
@@ -137,6 +148,7 @@ def test_order_analysis_deduplicates_by_request_message_after_rejection(
 def test_order_analysis_stops_while_approval_is_pending_and_requires_new_request(
     analysis, notify, tenant_data, django_capture_on_commit_callbacks,
 ):
+    catalog_item(tenant_data, "Soro")
     first = inbound(tenant_data, "wamid.order.initial", "Quero comprar um soro")
     analysis.return_value = {
         "temperature": "hot", "score": 90, "summary": "Pedido de soro",
@@ -169,8 +181,90 @@ def test_order_analysis_stops_while_approval_is_pending_and_requires_new_request
     assert notify.call_count == 2
 
 
+@patch("saas.tasks.notify_pending_order.delay")
+@patch("saas.tasks.analyze_sales_conversation")
+def test_ai_order_requires_active_catalog_item_and_ignores_generated_price(
+    analysis, notify, tenant_data, django_capture_on_commit_callbacks,
+):
+    source = inbound(tenant_data, "wamid.catalog.request", "Quero contratar instalacao")
+    analysis.return_value = {
+        "temperature": "hot", "score": 90, "summary": "Serviço solicitado",
+        "buying_signals": [], "objections": [], "recommended_action": "Revisar",
+        "order_requested": True, "order_source_message_id": source.pk,
+        "order": {"items": [{"name": "INSTALAÇÃO", "quantity": "1", "unit_price": "9999.00"}],
+                  "total": "9999.00", "summary": "Instalação"},
+    }
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+    notify.assert_not_called()
+
+    item = catalog_item(tenant_data, "Instalação", kind=CatalogItem.Kind.SERVICE)
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    order = Order.objects.get(conversation=tenant_data["conversation"])
+    assert order.items == [{"catalog_item_id": str(item.pk), "name": "Instalação", "quantity": "1", "unit_price": None}]
+    assert order.total is None
+    assert order.business_unit_id == item.business_unit_id
+    notify.assert_called_once()
+
+
+@pytest.mark.parametrize("catalog_case", ["unrelated", "wrong_source", "inactive", "other_company", "other_unit", "ambiguous"])
+@patch("saas.tasks.notify_pending_order.delay")
+@patch("saas.tasks.analyze_sales_conversation")
+def test_ai_order_rejects_unmatched_or_unavailable_catalog_item(
+    analysis, notify, tenant_data, catalog_case, django_capture_on_commit_callbacks,
+):
+    source_text = "Quero comprar soro" if catalog_case in {"unrelated", "wrong_source"} else "Quero comprar chopeira"
+    source = inbound(tenant_data, f"wamid.catalog.{catalog_case}", source_text)
+    proposed_name = "Soro" if catalog_case == "unrelated" else "Chopeira"
+    if catalog_case == "other_company":
+        catalog_item(tenant_data, "Chopeira", company=tenant_data["company_b"])
+    elif catalog_case == "other_unit":
+        other_unit = BusinessUnit.objects.create(company=tenant_data["company"], name="Outra", slug="outra")
+        catalog_item(tenant_data, "Chopeira", business_unit=other_unit)
+    elif catalog_case == "inactive":
+        catalog_item(tenant_data, "Chopeira", is_active=False)
+    elif catalog_case == "ambiguous":
+        catalog_item(tenant_data, "Chopeira")
+        catalog_item(tenant_data, "CHOPEIRA")
+    else:
+        catalog_item(tenant_data, "Chopeira")
+    analysis.return_value = {
+        "temperature": "hot", "score": 90, "summary": "Pedido sugerido",
+        "buying_signals": [], "objections": [], "recommended_action": "Revisar",
+        "order_requested": True, "order_source_message_id": source.pk,
+        "order": {"items": [{"name": proposed_name, "quantity": "1"}]},
+    }
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+    notify.assert_not_called()
+
+
+@pytest.mark.parametrize("names", [["Leite", "Soro"], ["Leite", "Leite"]])
+@patch("saas.tasks.notify_pending_order.delay")
+@patch("saas.tasks.analyze_sales_conversation")
+def test_ai_order_rejects_mixed_or_duplicate_items(
+    analysis, notify, tenant_data, names, django_capture_on_commit_callbacks,
+):
+    catalog_item(tenant_data, "Leite")
+    source = inbound(tenant_data, "wamid.catalog.mixed", "Quero comprar leite e soro")
+    analysis.return_value = {
+        "temperature": "hot", "score": 90, "summary": "Pedido sugerido",
+        "buying_signals": [], "objections": [], "recommended_action": "Revisar",
+        "order_requested": True, "order_source_message_id": source.pk,
+        "order": {"items": [{"name": name, "quantity": "1"} for name in names]},
+    }
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+    notify.assert_not_called()
+
+
 @patch("saas.tasks.analyze_sales_conversation")
 def test_ai_cannot_create_order_from_quote_or_vague_request(analysis, tenant_data):
+    catalog_item(tenant_data, "Soro")
     source = inbound(tenant_data, "wamid.quote", "Qual o preço do soro?")
     analysis.return_value = {
         "temperature": "hot", "score": 90, "summary": "Cotação",
@@ -187,6 +281,10 @@ def test_ai_cannot_create_order_from_quote_or_vague_request(analysis, tenant_dat
     assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
     analysis.return_value["order"]["items"] = [{"name": "Soro", "quantity": "1"}]
     source.text = "Não quero comprar soro agora"
+    source.save(update_fields=["text"])
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+    source.text = "Não quero contratar soro agora"
     source.save(update_fields=["text"])
     analyze_conversation.run(tenant_data["conversation"].pk)
     assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
@@ -209,6 +307,7 @@ def test_order_alert_requires_opt_in_and_sends_only_once(send, tenant_data):
 
 @patch("saas.tasks.analyze_sales_conversation")
 def test_order_analysis_rejects_missing_or_cross_tenant_source(analysis, tenant_data):
+    catalog_item(tenant_data, "Leite")
     analysis.return_value = {
         "temperature": "hot", "score": 90, "summary": "Cliente fez um pedido.",
         "buying_signals": [], "objections": [], "recommended_action": "Revisar pedido.",
