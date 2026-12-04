@@ -5,6 +5,7 @@ import hmac
 import json
 import re
 import uuid
+from datetime import timedelta
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -108,6 +109,59 @@ class BillingSignupInput(PaymentInput, BillingProfileInput):
         except DjangoValidationError as exc:
             raise serializers.ValidationError(exc.messages) from exc
         return value
+
+
+class PublicTrialInput(BillingProfileInput):
+    email = serializers.EmailField(max_length=254)
+    password = serializers.CharField(min_length=8, max_length=128, write_only=True)
+    company_name = serializers.CharField(max_length=160)
+
+    def validate_email(self, value):
+        return value.strip().lower()
+
+    def validate_password(self, value):
+        try:
+            validate_password(value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages) from exc
+        return value
+
+
+class PublicTrialSignupView(APIView):
+    permission_classes = (AllowAny,)
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = "public_signup"
+
+    @method_decorator(csrf_protect)
+    def post(self, request):
+        if not settings.GESTTECH_PUBLIC_URL or not settings.GESTTECH_FROM_EMAIL or (
+                not settings.DEBUG and not all((settings.EMAIL_HOST, settings.EMAIL_HOST_USER, settings.EMAIL_HOST_PASSWORD))):
+            return Response({"detail": "Cadastro temporariamente indisponível. Envio de e-mail não configurado."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        serializer = PublicTrialInput(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        email = data["email"]
+        if User.objects.filter(Q(email__iexact=email) | Q(username__iexact=email)).exists():
+            raise ValidationError({"email": "Este e-mail já está cadastrado. Entre na sua conta ou contate o suporte."})
+        try:
+            with transaction.atomic():
+                user = User.objects.create_user(username=email, email=email, password=data["password"], is_active=False)
+                user.first_name = data["full_name"].split()[0]
+                user.save(update_fields=["first_name"])
+                company = _new_company(data["company_name"])
+                company.plan = PlanVersion.objects.get(code="basic", version=3)
+                company.trial_expires_at = timezone.now() + timedelta(days=7)
+                company.save(update_fields=["plan", "trial_expires_at"])
+                Membership.objects.create(user=user, company=company, role=Membership.Role.OWNER)
+                profile = BillingCustomer.objects.create(user=user, full_name=data["full_name"])
+                queue_verification_email(profile.pk)
+        except IntegrityError as exc:
+            raise ValidationError({"email": "Este e-mail já está cadastrado."}) from exc
+        response = Response({"detail": "Confirme seu e-mail para começar a usar o teste gratuito."},
+                            status=status.HTTP_201_CREATED)
+        response["Cache-Control"] = "no-store"
+        return response
 
 
 class BillingExtraCompanyInput(PaymentInput):

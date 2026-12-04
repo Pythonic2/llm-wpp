@@ -47,7 +47,7 @@ from .webhooks import whatsapp_webhook
 from .team_invites import AcceptTeamInviteView
 from .staff_api import StaffCreateView, InitialPasswordView
 from .billing_api import (
-    PublicSignupView, PublicCheckoutStatusView, PublicCheckoutPixView, ExtraCompanyCheckoutView, ExtraNumberCheckoutView,
+    PublicSignupView, PublicTrialSignupView, PublicCheckoutStatusView, PublicCheckoutPixView, ExtraCompanyCheckoutView, ExtraNumberCheckoutView,
     BillingQuotaView, BillingProfileStatusView,
     PublicVerifyEmailView, PublicResendEmailView, PublicPricesView,
     SubscriptionListView, SubscriptionCancelView,
@@ -62,6 +62,7 @@ from .unit_api import UnitListView, UnitDetailView, NumberUnitView, DocumentShar
 
 urlpatterns = [
     path("v1/public/signup/", PublicSignupView.as_view(), name="api-public-signup"),
+    path("v1/public/trial/", PublicTrialSignupView.as_view(), name="api-public-trial"),
     path("v1/public/prices/", PublicPricesView.as_view(), name="api-public-prices"),
     path("v1/public/team-invites/accept/", AcceptTeamInviteView.as_view(), name="api-team-invite-accept"),
     path("v1/public/verify-email/", PublicVerifyEmailView.as_view(), name="api-public-verify-email"),

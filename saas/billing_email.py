@@ -10,7 +10,7 @@ from django.core.mail import send_mail
 from django.db import transaction
 from django.utils import timezone
 
-from .models import BillingCheckout, BillingCustomer
+from .models import BillingCheckout, BillingCustomer, Membership
 
 logger = logging.getLogger(__name__)
 SALT = "gesttech-billing-email-v1"
@@ -23,9 +23,16 @@ def send_verification_email(profile_id):
         return
     token = signing.dumps({"user_id": profile.user_id, "email": profile.user.email}, salt=SALT)
     url = f"{settings.GESTTECH_PUBLIC_URL.rstrip('/')}/verify-email?{urlencode({'token': token})}"
+    trial_signup = Membership.objects.filter(
+        user_id=profile.user_id, role=Membership.Role.OWNER,
+        company__trial_expires_at__isnull=False,
+        company__billing_checkouts__isnull=True,
+    ).exists()
+    intro = ("Seu teste gratuito de 7 dias começou no cadastro. Não há cobrança automática. "
+             if trial_signup else "Seu cadastro está quase pronto. A liberação também depende da confirmação do pagamento. ")
     send_mail(
         "Confirme seu e-mail no Gest Tech",
-        f"Para confirmar seu e-mail e liberar sua conta após o pagamento, abra este link: {url}\n\nEste link expira em 48 horas.",
+        f"{intro}Confirme seu e-mail neste link: {url}\n\nEste link expira em 48 horas.",
         settings.GESTTECH_FROM_EMAIL,
         [profile.user.email],
         fail_silently=False,
@@ -56,10 +63,15 @@ def confirm_email(token):
         if profile.email_verified_at is None:
             profile.email_verified_at = timezone.now()
             profile.save(update_fields=["email_verified_at", "updated_at"])
-        if BillingCheckout.objects.filter(
+        has_paid_checkout = BillingCheckout.objects.filter(
             user_id=user_id, kind=BillingCheckout.Kind.FIRST_COMPANY,
             status=BillingCheckout.Status.PAID,
-        ).exists():
+        ).exists()
+        has_valid_trial = Membership.objects.filter(
+            user_id=user_id, role=Membership.Role.OWNER,
+            company__trial_expires_at__gt=timezone.now(), company__archived_at__isnull=True,
+        ).exists()
+        if has_paid_checkout or has_valid_trial:
             user = get_user_model().objects.select_for_update().get(pk=user_id)
             if not user.is_active:
                 user.is_active = True

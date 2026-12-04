@@ -1,0 +1,8 @@
+# Revisão de segurança
+
+- **Superfície:** `POST /api/v1/public/trial/` aceita cadastro sem sessão. Usa CSRF, limite compartilhado de 5 requisições por hora e validação de e-mail/senha do Django. Teste sem CSRF recebeu 403; duplicata e senha inválida receberam 400.
+- **Isolamento:** a empresa nasce com um único proprietário, identificador e slug novos. O acesso continua condicionado a `trial_expires_at` e às consultas de empresas acessíveis. Antes da confirmação do e-mail, `User.is_active=False`; após expiração, a empresa desaparece da lista. Testes cobrem esses limites.
+- **Cobrança:** o fluxo de teste não cria `BillingCheckout`, não chama Asaas e não coleta cartão ou Pix. O checkout pago existente e os webhooks não foram alterados. Testes de faturamento e acesso existentes passaram no banco local de teste.
+- **Repetição/concorrência:** e-mail é normalizado para minúsculas; `username` único no banco impede duas contas iguais em corrida. Repetição não renova o prazo. Contas com endereços diferentes ainda podem ser criadas por atacantes distribuídos; a mitigação atual é throttle e confirmação da caixa postal. Monitorar volume de cadastros e custos de IA após publicação.
+- **Dados e logs:** senha é write-only no serializer e não aparece na resposta; o e-mail de confirmação usa token assinado com validade de 48 horas. O backend não registra dados do formulário.
+- **Limite da validação:** testes de backend usaram SQLite temporário sem migrations por incompatibilidade do `CREATE EXTENSION` PostgreSQL; as migrations aplicadas e `SELECT 1` foram conferidos no Neon apenas por leitura. Não foi criado cadastro real de teste em produção.
