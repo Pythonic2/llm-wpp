@@ -1,0 +1,13 @@
+# Publicação Pix mensal manual — 03/12/2026
+
+- Código backend `1139de42c1703004c927873d16a52f7412c5ec9a`, imagem ARM64 `ghcr.io/pythonic2/llm-wpp@sha256:d25ae154282e132b8113e1bb5f8aeccbde0eeb54d6a5badb74c37eb76e3acc9b`; pin GitOps `875595e`. Código frontend `54a5ae026a8bbba3a94805ea0caaad4ae5394075`, imagem ARM64 `ghcr.io/pythonic2/llm-wpp-frontend@sha256:588ab344c5fe2102b3804520dc58140f2f155a4f33f10a22cbc6019c98a4aa08`; pin GitOps `432d9a6`.
+- Backend: 219 testes passaram em PostgreSQL local com pgvector; 24 testes focados de Asaas passaram após o ajuste final de callback e recuperação da primeira cobrança. Frontend: 56 testes e build passaram. `manage.py check` e `makemigrations --check --dry-run` passaram.
+- Produção: Neon respondeu `SELECT 1`; antes da atualização estava na `saas.0036_asaas_only`. O plano apresentou apenas dois `AddField`; `saas.0037_billing_pix_method` foi aplicada com sucesso. Os containers antigos permaneceram ativos durante a migration.
+- Backup privado anterior à migration: `/home/pi/gesttech-release-20261127/backup/crm-pre-pix-20261203.dump`, 603443 bytes, SHA-256 `e51c51515909c580f3be8a3ba26720bb0a1e5164d70ded7d4f5070131e7ffc15`, permissão 0600. `pg_restore --list` e leitura integral do arquivo passaram.
+- A conta Asaas de produção tinha uma chave Pix ativa. O webhook existente estava habilitado e sem interrupção; `PAYMENT_CREATED` foi acrescentado após a entrada do backend novo, preservando os outros 12 eventos. Nova leitura confirmou todos os eventos necessários. Não foram criados cliente, assinatura ou cobrança reais durante a validação.
+- Validação: backend, worker, agendador e frontend executam os IDs das imagens correspondentes aos digests fixados. Backend e frontend locais e públicos responderam HTTP 200; API pública informou Asaas, produção e checkout habilitado. O bundle frontend contém “Pix mensal manual”. Worker Celery respondeu `pong`. Webhook sem autenticação retornou HTTP 403.
+
+## Recuperação
+
+- Compose anteriores, preservados antes da troca: `/home/pi/gesttech-release-20261127/backup/saas-compose-pre-pix-20261203.yml` e `/home/pi/gesttech-release-20261127/backup/front-saas-compose-pre-pix-20261203.yml`. Compose da publicação: `saas-compose-pix-candidate.yml` e `front-saas-compose-pix-candidate.yml` na mesma pasta.
+- A migration 0037 é aditiva: a imagem anterior consegue operar com as colunas extras. Se houver assinatura Pix criada após esta publicação, a imagem anterior não conciliará seus pagamentos; ao reverter, desabilitar novas compras Pix e acompanhar as cobranças no Asaas até restaurar esta versão. Restauração do dump é uma ação separada que exige autorização específica e avaliação dos pagamentos posteriores.
