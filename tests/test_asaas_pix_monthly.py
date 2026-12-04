@@ -7,7 +7,7 @@ import pytest
 from django.core.cache import cache
 from django.urls import reverse
 
-from saas.asaas import AsaasClient, AsaasError, reconcile
+from saas.asaas import AsaasClient, AsaasError, _invoice_link, reconcile
 from saas.billing_api import BillingSignupInput
 from saas.models import BillingCheckout, Company
 
@@ -69,6 +69,12 @@ def test_card_still_default_without_tax_id(pix_settings):
     assert serializer.validated_data["payment_method"] == "credit_card"
 
 
+def test_asaas_invoice_link_with_underscore_is_accepted_without_other_hosts(pix_settings):
+    assert _invoice_link("https://sandbox.asaas.com/i/AB_cd123") == "https://sandbox.asaas.com/i/AB_cd123"
+    with pytest.raises(AsaasError):
+        _invoice_link("https://other.example/i/AB_cd123")
+
+
 def test_pix_subscription_awaits_verified_payment_and_keeps_manual_mode(client, pix_settings):
     checkout = None
     paid = False
@@ -79,6 +85,8 @@ def test_pix_subscription_awaits_verified_payment_and_keeps_manual_mode(client, 
         calls.append((method, path))
         if (method, path) == ("POST", "/customers"):
             assert json["cpfCnpj"] == "52998224725"
+            assert json["notificationDisabled"] is True
+            assert "email" not in json
             return {"id": CUSTOMER_ID}
         if (method, path) == ("POST", "/subscriptions"):
             assert json["billingType"] == "PIX"
@@ -167,3 +175,51 @@ def test_pix_webhook_cannot_activate_with_mismatched_payment(client, pix_setting
             reconcile(checkout.pk, event_type="PAYMENT_RECEIVED")
     checkout.refresh_from_db()
     assert checkout.status == BillingCheckout.Status.PENDING
+
+
+def test_pix_instruction_is_bound_to_pending_checkout_and_does_not_grant_access(client, pix_settings):
+    checkout = None
+    rows = []
+    qr = {"encodedImage": "aGVsbG8=", "payload": "00020126830014br.gov.bcb.pix2551pix-h.asaas.com/pixqrcode/123456", "expirationDate": "2027-12-03 00:00:00"}
+
+    def provider(_self, method, path, *, json=None, params=None):
+        nonlocal checkout
+        if path == "/customers":
+            return {"id": CUSTOMER_ID}
+        if path == "/subscriptions" and method == "POST":
+            return {"id": SUBSCRIPTION_ID, **json}
+        if checkout is None:
+            checkout = BillingCheckout.objects.get(asaas_subscription_id=SUBSCRIPTION_ID)
+        if path == f"/subscriptions/{SUBSCRIPTION_ID}":
+            return _subscription(checkout)
+        if path == "/payments":
+            return {"data": rows, "hasMore": False}
+        if path == "/payments/pay_pix123/pixQrCode":
+            return qr
+        raise AssertionError((method, path))
+
+    with patch.object(AsaasClient, "request", provider), patch("saas.tasks.reconcile_asaas_checkout.apply_async"):
+        created = _signup(client)
+        assert created.status_code == 201
+        checkout = BillingCheckout.objects.get(pk=created.json()["id"])
+        url = reverse("api-public-checkout-pix", kwargs={"token": checkout.status_token})
+        waiting = client.get(url)
+        assert waiting.status_code == 202
+        rows.append(_payment(checkout))
+        instruction = client.get(url)
+        assert instruction.status_code == 200
+        assert instruction.json() == {"encoded_image": qr["encodedImage"], "payload": qr["payload"], "expiration_date": qr["expirationDate"]}
+        assert instruction["Cache-Control"] == "no-store"
+        assert "cpfCnpj" not in instruction.content.decode()
+        checkout.refresh_from_db()
+        assert checkout.status == BillingCheckout.Status.PENDING
+        assert checkout.company.billing_status == Company.BillingStatus.PENDING
+        rows[0]["customer"] = "cus_other"
+        cache.clear()
+        mismatch = client.get(url)
+        assert mismatch.status_code == 503
+        assert qr["payload"] not in mismatch.content.decode()
+        checkout.status = BillingCheckout.Status.PAID
+        checkout.save(update_fields=["status"])
+        assert client.get(url).status_code == 409
+    assert client.get(reverse("api-public-checkout-pix", kwargs={"token": "00000000-0000-0000-0000-000000000001"})).status_code == 404

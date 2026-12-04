@@ -9,6 +9,7 @@ import uuid
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
+from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Q
@@ -31,7 +32,7 @@ from .billing import (
 from .billing_email import confirm_email, queue_verification_email
 from .business_units import plan_for, unit_capacity
 from .models import BillingCheckout, BillingCustomer, BillingEvent, BusinessUnit, Company, Membership, PlanVersion, WhatsAppNumber
-from .asaas import AsaasClient, AsaasError, authentic_webhook
+from .asaas import AsaasClient, AsaasError, authentic_webhook, pix_instruction
 
 User = get_user_model()
 
@@ -256,6 +257,38 @@ class PublicCheckoutStatusView(APIView):
             "email_verified": bool(checkout.user.billing_customer.email_verified_at),
             "can_login": checkout.kind == BillingCheckout.Kind.FIRST_COMPANY and checkout.status == BillingCheckout.Status.PAID and checkout.user.is_active,
         })
+        response["Cache-Control"] = "no-store"
+        return response
+
+
+class PublicCheckoutPixView(APIView):
+    permission_classes = (AllowAny,)
+    authentication_classes = ()
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = "public_checkout_pix"
+
+    def get(self, request, token):
+        checkout = BillingCheckout.objects.filter(status_token=token).first()
+        if checkout is None or checkout.payment_method != BillingCheckout.PaymentMethod.PIX:
+            return Response({"detail": "Cobrança Pix não encontrada."}, status=status.HTTP_404_NOT_FOUND)
+        if checkout.status != BillingCheckout.Status.PENDING:
+            response = Response({"detail": "Esta cobrança não está pendente."}, status=status.HTTP_409_CONFLICT)
+        else:
+            cache_key = f"billing:pix-instruction:{checkout.pk}"
+            instruction = cache.get(cache_key)
+            if instruction is None:
+                try:
+                    instruction = pix_instruction(checkout)
+                except AsaasError:
+                    response = Response({"detail": "Não foi possível consultar o Pix agora. Tente novamente."},
+                                        status=status.HTTP_503_SERVICE_UNAVAILABLE)
+                else:
+                    if instruction:
+                        cache.set(cache_key, instruction, timeout=30)
+                    response = Response(instruction or {"detail": "A cobrança Pix está sendo preparada."},
+                                        status=status.HTTP_200_OK if instruction else status.HTTP_202_ACCEPTED)
+            else:
+                response = Response(instruction)
         response["Cache-Control"] = "no-store"
         return response
 

@@ -88,7 +88,7 @@ def _invoice_link(value):
     parsed = urlsplit(str(value))
     allowed = {"asaas.com", "www.asaas.com"} if mode() == "production" else {"sandbox.asaas.com"}
     if (parsed.scheme != "https" or parsed.netloc not in allowed
-            or not re.fullmatch(r"/(?:[A-Za-z0-9]+/)?i/[A-Za-z0-9]+/?", parsed.path)):
+            or not re.fullmatch(r"/(?:[A-Za-z0-9]+/)?i/[A-Za-z0-9_-]+/?", parsed.path)):
         raise AsaasError("Link de cobrança Asaas inválido.")
     return str(value)
 
@@ -152,10 +152,17 @@ def provision(checkout, *, tax_id=None):
         if checkout.payment_method == BillingCheckout.PaymentMethod.PIX:
             if checkout.asaas_customer_id:
                 customer_id = checkout.asaas_customer_id
+                customer = client.request("GET", f"/customers/{customer_id}")
+                if customer.get("id") != customer_id or customer.get("externalReference") != str(checkout.pk):
+                    raise AsaasError("Cliente Asaas divergente.")
+                if customer.get("notificationDisabled") is not True:
+                    updated = client.request("PUT", f"/customers/{customer_id}", json={"notificationDisabled": True})
+                    if updated.get("id") != customer_id or updated.get("notificationDisabled") is not True:
+                        raise AsaasError("Notificações Asaas não desativadas.")
             else:
                 customer = client.request("POST", "/customers", json={
                     "name": checkout.user.billing_customer.full_name,
-                    "cpfCnpj": tax_id, "email": checkout.user.email,
+                    "cpfCnpj": tax_id, "notificationDisabled": True,
                     "externalReference": str(checkout.pk),
                 })
                 customer_id = str(customer.get("id") or "")
@@ -234,6 +241,49 @@ def _latest_subscription_payment(client, subscription_id, customer_id, amount):
     if len(matching) != len(rows):
         raise AsaasError("Cobranças Asaas divergentes.")
     return max(matching, key=lambda row: (str(row.get("dueDate") or ""), str(row.get("id") or "")), default=None)
+
+
+def pix_instruction(checkout):
+    """Return only the Pix instruction for this checkout's verified, unpaid charge."""
+    if (checkout.provider != BillingCheckout.Provider.ASAAS
+            or checkout.payment_method != BillingCheckout.PaymentMethod.PIX
+            or checkout.status != BillingCheckout.Status.PENDING
+            or checkout.payment_environment != mode()
+            or not checkout.asaas_subscription_id or not checkout.asaas_customer_id):
+        return None
+    client = AsaasClient()
+    subscription = client.request("GET", f"/subscriptions/{checkout.asaas_subscription_id}")
+    if (subscription.get("id") != checkout.asaas_subscription_id
+            or subscription.get("customer") != checkout.asaas_customer_id
+            or subscription.get("billingType") != "PIX"
+            or subscription.get("cycle") != "MONTHLY"
+            or subscription.get("externalReference") != str(checkout.pk)
+            or _amount(subscription.get("value")) != checkout.amount
+            or subscription.get("status") != "ACTIVE"):
+        raise AsaasError("Assinatura Pix divergente.")
+    result = client.request("GET", "/payments", params={"subscription": checkout.asaas_subscription_id, "limit": 100})
+    rows = result.get("data")
+    if not isinstance(rows, list) or result.get("hasMore"):
+        raise AsaasError("Cobranças Pix não conciliadas.")
+    if any(not isinstance(row, dict) or row.get("subscription") != checkout.asaas_subscription_id
+           or row.get("customer") != checkout.asaas_customer_id or row.get("billingType") != "PIX"
+           or _amount(row.get("value")) != checkout.amount for row in rows):
+        raise AsaasError("Cobranças Pix divergentes.")
+    pending = [row for row in rows if row.get("status") in {"PENDING", "OVERDUE"}]
+    payment = max(pending, key=lambda row: (str(row.get("dueDate") or ""), str(row.get("id") or "")), default=None)
+    if payment is None:
+        return None
+    payment_id = str(payment.get("id") or "")
+    if not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+        raise AsaasError("Cobrança Pix inválida.")
+    result = client.request("GET", f"/payments/{payment_id}/pixQrCode")
+    image, payload = result.get("encodedImage"), result.get("payload")
+    if (not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9+/=]+", image)
+            or len(image) > 300_000 or not isinstance(payload, str)
+            or not 30 <= len(payload) <= 5_000):
+        raise AsaasError("QR Code Pix indisponível.")
+    return {"encoded_image": image, "payload": payload,
+            "expiration_date": str(result.get("expirationDate") or "")[:32]}
 
 
 def reconcile(checkout_id, *, event_id=None, event_type="reconcile"):
