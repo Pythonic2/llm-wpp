@@ -274,7 +274,7 @@ def pix_instruction(checkout):
     if payment is None:
         return None
     payment_id = str(payment.get("id") or "")
-    if not re.fullmatch(r"pay_[A-Za-z0-9]+", payment_id):
+    if not re.fullmatch(r"pay_[A-Za-z0-9_-]+", payment_id):
         raise AsaasError("Cobrança Pix inválida.")
     result = client.request("GET", f"/payments/{payment_id}/pixQrCode")
     image, payload = result.get("encodedImage"), result.get("payload")

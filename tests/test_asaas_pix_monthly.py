@@ -194,7 +194,7 @@ def test_pix_instruction_is_bound_to_pending_checkout_and_does_not_grant_access(
             return _subscription(checkout)
         if path == "/payments":
             return {"data": rows, "hasMore": False}
-        if path == "/payments/pay_pix123/pixQrCode":
+        if path == "/payments/pay_pix_123/pixQrCode":
             return qr
         raise AssertionError((method, path))
 
@@ -205,7 +205,7 @@ def test_pix_instruction_is_bound_to_pending_checkout_and_does_not_grant_access(
         url = reverse("api-public-checkout-pix", kwargs={"token": checkout.status_token})
         waiting = client.get(url)
         assert waiting.status_code == 202
-        rows.append(_payment(checkout))
+        rows.append(_payment(checkout, id="pay_pix_123"))
         instruction = client.get(url)
         assert instruction.status_code == 200
         assert instruction.json() == {"encoded_image": qr["encodedImage"], "payload": qr["payload"], "expiration_date": qr["expirationDate"]}
