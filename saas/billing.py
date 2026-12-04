@@ -34,9 +34,9 @@ def checkout_link(checkout):
     return checkout.checkout_url
 
 
-def provision_checkout(checkout):
+def provision_checkout(checkout, *, tax_id=None):
     from .asaas import provision
-    return provision(checkout)
+    return provision(checkout, tax_id=tax_id)
 
 
 def unit_number_capacity(unit):

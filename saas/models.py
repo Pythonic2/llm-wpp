@@ -808,6 +808,10 @@ class BillingCheckout(models.Model):
     class Provider(models.TextChoices):
         ASAAS = "asaas", "Asaas"
 
+    class PaymentMethod(models.TextChoices):
+        CREDIT_CARD = "credit_card", "Cartão de crédito"
+        PIX = "pix", "Pix mensal"
+
     class Kind(models.TextChoices):
         FIRST_COMPANY = "first_company", "Primeira empresa"
         EXTRA_COMPANY = "extra_company", "Empresa adicional"
@@ -831,11 +835,13 @@ class BillingCheckout(models.Model):
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
     amount = models.DecimalField(max_digits=8, decimal_places=2)
     provider = models.CharField(max_length=16, choices=Provider.choices, default=Provider.ASAAS)
+    payment_method = models.CharField(max_length=12, choices=PaymentMethod.choices, default=PaymentMethod.CREDIT_CARD)
     payment_environment = models.CharField(max_length=10, default="sandbox")
     request_key = models.CharField(max_length=128, blank=True)
     request_hash = models.CharField(max_length=64, blank=True)
     status_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     asaas_checkout_id = models.CharField(max_length=80, null=True, blank=True, unique=True)
+    asaas_customer_id = models.CharField(max_length=80, blank=True)
     asaas_subscription_id = models.CharField(max_length=80, null=True, blank=True, unique=True)
     last_payment_id = models.CharField(max_length=80, blank=True)
     last_due_date = models.DateField(null=True, blank=True)

@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from celery import shared_task
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.db.models import OuterRef, Subquery
+from django.db.models import OuterRef, Q, Subquery
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from redis.exceptions import LockError
@@ -235,8 +235,7 @@ def reconcile_asaas_billing():
         provider=BillingCheckout.Provider.ASAAS,
         payment_environment=mode(),
         status__in=[BillingCheckout.Status.PAID, BillingCheckout.Status.PENDING, BillingCheckout.Status.REVIEW],
-        asaas_checkout_id__isnull=False,
-    ).values_list("pk", flat=True).iterator(chunk_size=200):
+    ).filter(Q(asaas_checkout_id__isnull=False) | Q(asaas_subscription_id__isnull=False)).values_list("pk", flat=True).iterator(chunk_size=200):
         reconcile_asaas_checkout.delay(str(checkout_id))
 
 

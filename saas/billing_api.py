@@ -60,11 +60,41 @@ def _public_test_blocked():
     return active_environment() == "sandbox" and not settings.DEBUG
 
 
+def _valid_tax_id(value):
+    digits = re.sub(r"\D", "", value)
+    if len(digits) not in {11, 14} or len(set(digits)) == 1:
+        return False
+    def digit(source, weights):
+        result = (sum(int(number) * weight for number, weight in zip(source, weights)) * 10) % 11
+        return 0 if result == 10 else result
+    if len(digits) == 11:
+        return (digit(digits[:9], range(10, 1, -1)) == int(digits[9])
+                and digit(digits[:10], range(11, 1, -1)) == int(digits[10]))
+    first = (5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2)
+    second = (6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2)
+    return digit(digits[:12], first) == int(digits[12]) and digit(digits[:13], second) == int(digits[13])
+
+
+class PaymentInput(serializers.Serializer):
+    payment_method = serializers.ChoiceField(choices=BillingCheckout.PaymentMethod.choices, default=BillingCheckout.PaymentMethod.CREDIT_CARD)
+    tax_id = serializers.CharField(max_length=18, required=False, write_only=True)
+
+    def validate(self, attrs):
+        if attrs["payment_method"] == BillingCheckout.PaymentMethod.PIX:
+            tax_id = re.sub(r"\D", "", attrs.get("tax_id", ""))
+            if not _valid_tax_id(tax_id):
+                raise serializers.ValidationError({"tax_id": "Informe CPF ou CNPJ válido para pagar por Pix."})
+            attrs["tax_id"] = tax_id
+        else:
+            attrs.pop("tax_id", None)
+        return attrs
+
+
 class BillingProfileInput(serializers.Serializer):
     full_name = serializers.CharField(max_length=160)
 
 
-class BillingSignupInput(BillingProfileInput):
+class BillingSignupInput(PaymentInput, BillingProfileInput):
     email = serializers.EmailField(max_length=254)
     password = serializers.CharField(min_length=8, max_length=128, write_only=True)
     company_name = serializers.CharField(max_length=160)
@@ -79,20 +109,20 @@ class BillingSignupInput(BillingProfileInput):
         return value
 
 
-class BillingExtraCompanyInput(serializers.Serializer):
+class BillingExtraCompanyInput(PaymentInput):
     company_name = serializers.CharField(max_length=160)
     billing_profile = BillingProfileInput(required=False)
     billing_email = serializers.EmailField(max_length=254, required=False)
 
 
-class BillingExtraNumberInput(serializers.Serializer):
+class BillingExtraNumberInput(PaymentInput):
     billing_profile = BillingProfileInput(required=False)
     billing_email = serializers.EmailField(max_length=254, required=False)
 
     def validate(self, attrs):
         if set(self.initial_data) - set(self.fields):
             raise serializers.ValidationError({"detail": "Campo não permitido nesta compra."})
-        return attrs
+        return super().validate(attrs)
 
 
 def _new_company(name):
@@ -109,24 +139,26 @@ def _response(checkout):
     return {
         "id": str(checkout.pk), "status_token": str(checkout.status_token),
         "status": checkout.status, "kind": checkout.kind, "amount": str(checkout.amount),
+        "payment_method": checkout.payment_method,
         "checkout_url": checkout_link(checkout) if link_available else "",
     }
 
 
-def _provision_response(checkout):
+def _provision_response(checkout, *, tax_id=None):
     try:
-        checkout = provision_checkout(checkout)
+        checkout = provision_checkout(checkout, tax_id=tax_id)
     except BillingProviderError as exc:
         checkout.refresh_from_db()
         return Response({**_response(checkout), "detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response(_response(checkout), status=status.HTTP_201_CREATED)
 
 
-def _existing_checkout_response(checkout):
+def _existing_checkout_response(checkout, *, tax_id=None):
     if (checkout.status == BillingCheckout.Status.PENDING
             and not checkout.asaas_checkout_id
+            and not checkout.asaas_subscription_id
             and not checkout.checkout_started_at):
-        return _provision_response(checkout)
+        return _provision_response(checkout, tax_id=tax_id)
     return Response(_response(checkout), status=status.HTTP_200_OK)
 
 
@@ -163,7 +195,7 @@ class PublicSignupView(APIView):
                     if existing_checkout.payment_environment != active_environment():
                         raise ValidationError({"detail": "Cadastro anterior pertence a outro ambiente. Contate o suporte."})
                     queue_verification_email(existing_user.billing_customer.pk)
-                    return _existing_checkout_response(existing_checkout)
+                    return _existing_checkout_response(existing_checkout, tax_id=data.get("tax_id"))
                 old_membership = Membership.objects.filter(
                     user=existing_user, role=Membership.Role.OWNER,
                     company__billing_status=Company.BillingStatus.PENDING,
@@ -181,10 +213,11 @@ class PublicSignupView(APIView):
                             kind=BillingCheckout.Kind.FIRST_COMPANY,
                             amount=company.plan.first_company_monthly_price,
                             provider=BillingCheckout.Provider.ASAAS,
+                            payment_method=data["payment_method"],
                             payment_environment=active_environment(),
                         )
                         queue_verification_email(profile.pk)
-                    return _provision_response(checkout)
+                    return _provision_response(checkout, tax_id=data.get("tax_id"))
             raise ValidationError({"email": "Este e-mail já está cadastrado. Entre na sua conta ou contate o suporte."})
         try:
             with transaction.atomic():
@@ -198,12 +231,13 @@ class PublicSignupView(APIView):
                     user=user, company=company, kind=BillingCheckout.Kind.FIRST_COMPANY,
                     amount=plan_for(company).first_company_monthly_price,
                     provider=BillingCheckout.Provider.ASAAS,
+                    payment_method=data["payment_method"],
                     payment_environment=active_environment(),
                 )
                 queue_verification_email(profile.pk)
         except IntegrityError as exc:
             raise ValidationError({"email": "Este e-mail já está cadastrado."}) from exc
-        return _provision_response(checkout)
+        return _provision_response(checkout, tax_id=data.get("tax_id"))
 
 
 class PublicCheckoutStatusView(APIView):
@@ -215,6 +249,7 @@ class PublicCheckoutStatusView(APIView):
             return Response({"detail": "Compra não encontrada."}, status=status.HTTP_404_NOT_FOUND)
         response = Response({
             "status": checkout.status, "kind": checkout.kind, "amount": str(checkout.amount),
+            "payment_method": checkout.payment_method,
             "checkout_url": checkout_link(checkout) if (checkout.status == BillingCheckout.Status.PENDING
                                                      and checkout.provider == BillingCheckout.Provider.ASAAS
                                                      and checkout.payment_environment == active_environment()) else "",
@@ -296,11 +331,12 @@ def _existing_request(user, request_key, request_hash):
     return checkout
 
 
-def _recover_pending_checkout(user, *, kind, request_key, request_hash, company_name=None, company_id=None, unit_name=None, business_unit_id=None):
+def _recover_pending_checkout(user, *, kind, request_key, request_hash, payment_method, company_name=None, company_id=None, unit_name=None, business_unit_id=None):
     """Reuse a checkout whose provider creation was definitively rejected."""
     query = BillingCheckout.objects.select_for_update().filter(
         user=user, kind=kind, status=BillingCheckout.Status.PENDING,
         asaas_checkout_id__isnull=True,
+        asaas_subscription_id__isnull=True, payment_method=payment_method,
         provider=BillingCheckout.Provider.ASAAS,
         checkout_started_at__isnull=True, payment_environment=active_environment(),
     )
@@ -338,13 +374,13 @@ class ExtraCompanyCheckoutView(APIView):
         request_hash = hashlib.sha256(json.dumps(request.data, sort_keys=True, default=str).encode()).hexdigest()
         existing = _existing_request(request.user, request_key, request_hash)
         if existing:
-            return _existing_checkout_response(existing)
+            return _existing_checkout_response(existing, tax_id=values.get("tax_id"))
         pending = _recover_pending_checkout(
             request.user, kind=BillingCheckout.Kind.EXTRA_COMPANY,
-            request_key=request_key, request_hash=request_hash, company_name=values["company_name"],
+            request_key=request_key, request_hash=request_hash, payment_method=values["payment_method"], company_name=values["company_name"],
         )
         if pending:
-            return _provision_response(pending)
+            return _provision_response(pending, tax_id=values.get("tax_id"))
         try:
             with transaction.atomic():
                 _set_billing_email(request.user, values.get("billing_email"))
@@ -355,14 +391,15 @@ class ExtraCompanyCheckoutView(APIView):
                     user=request.user, company=company, kind=BillingCheckout.Kind.EXTRA_COMPANY,
                     amount=plan_for(company).extra_company_monthly_price, request_key=request_key, request_hash=request_hash,
                     provider=BillingCheckout.Provider.ASAAS,
+                    payment_method=values["payment_method"],
                     payment_environment=active_environment(),
                 )
         except IntegrityError:
             existing = _existing_request(request.user, request_key, request_hash)
             if existing:
-                return _existing_checkout_response(existing)
+                return _existing_checkout_response(existing, tax_id=values.get("tax_id"))
             raise ValidationError({"detail": "Compra já em andamento. Consulte sua lista de empresas."})
-        return _provision_response(checkout)
+        return _provision_response(checkout, tax_id=values.get("tax_id"))
 
 
 class ExtraNumberCheckoutView(APIView):
@@ -400,7 +437,7 @@ class ExtraNumberCheckoutView(APIView):
 
         existing = check_existing()
         if existing:
-            return _existing_checkout_response(existing)
+            return _existing_checkout_response(existing, tax_id=values.get("tax_id"))
         try:
             with transaction.atomic():
                 company = Company.objects.select_for_update().get(pk=company_id)
@@ -413,7 +450,7 @@ class ExtraNumberCheckoutView(APIView):
                 else:
                     pending = _recover_pending_checkout(
                         request.user, kind=BillingCheckout.Kind.EXTRA_NUMBER,
-                        request_key=request_key, request_hash=request_hash,
+                        request_key=request_key, request_hash=request_hash, payment_method=values["payment_method"],
                         company_id=company_id, business_unit_id=unit.pk,
                     )
                     if pending:
@@ -428,16 +465,17 @@ class ExtraNumberCheckoutView(APIView):
                             amount=plan.additional_whatsapp_monthly_price,
                             request_key=request_key, request_hash=request_hash,
                             provider=BillingCheckout.Provider.ASAAS,
+                            payment_method=values["payment_method"],
                             payment_environment=active_environment(),
                         )
         except IntegrityError:
             existing = check_existing()
             if existing:
-                return _existing_checkout_response(existing)
+                return _existing_checkout_response(existing, tax_id=values.get("tax_id"))
             raise ValidationError({"detail": "Compra já em andamento. Tente novamente."}) from None
         if existing:
-            return _existing_checkout_response(checkout)
-        return _provision_response(checkout)
+            return _existing_checkout_response(checkout, tax_id=values.get("tax_id"))
+        return _provision_response(checkout, tax_id=values.get("tax_id"))
 
 
 class BillingProfileStatusView(APIView):
@@ -511,6 +549,8 @@ class SubscriptionListView(APIView):
         return Response([{
             "id": str(item.pk), "company_id": str(item.company_id), "company_name": item.company.name,
             "kind": item.kind, "status": item.status, "amount": str(item.amount),
+            "payment_method": item.payment_method,
+            "payment_url": item.checkout_url if item.payment_method == BillingCheckout.PaymentMethod.PIX and item.status == BillingCheckout.Status.PAID else "",
             "cancel_requested_at": item.cancel_requested_at,
             "cancel_confirmed_at": item.cancel_confirmed_at,
             "access_until": item.cancel_access_until,
@@ -580,7 +620,7 @@ def asaas_webhook(request):
             return JsonResponse({"ok": True})
         if event_type == "CHECKOUT_PAID" and checkout_data.get("status") != "PAID":
             raise ValueError("status")
-        if event_type in {"CHECKOUT_PAID", "PAYMENT_CONFIRMED", "PAYMENT_RECEIVED", "PAYMENT_OVERDUE",
+        if event_type in {"CHECKOUT_PAID", "PAYMENT_CREATED", "PAYMENT_CONFIRMED", "PAYMENT_RECEIVED", "PAYMENT_OVERDUE",
                           "PAYMENT_REFUNDED", "PAYMENT_CHARGEBACK_REQUESTED"}:
             from .tasks import reconcile_asaas_checkout
             with transaction.atomic():

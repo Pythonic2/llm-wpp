@@ -2,11 +2,12 @@
 
 import calendar
 import hmac
+import logging
 import re
 import uuid
 from datetime import datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from django.conf import settings
@@ -14,6 +15,8 @@ from django.db import transaction
 from django.utils import timezone
 
 from .models import BillingCheckout, BillingEvent, Company
+
+logger = logging.getLogger(__name__)
 
 
 class AsaasError(Exception):
@@ -43,7 +46,7 @@ class AsaasClient:
             raise AsaasError("Chave Asaas incompatível com sandbox.")
 
     def request(self, method, path, *, json=None, params=None):
-        if not path.startswith(("/checkouts", "/payments", "/subscriptions")):
+        if not path.startswith(("/checkouts", "/customers", "/payments", "/subscriptions")):
             raise AsaasError("Operação Asaas inválida.")
         try:
             response = httpx.request(
@@ -79,11 +82,26 @@ def _link(checkout_id):
     return f"https://{host}/checkoutSession/show?id={checkout_id}"
 
 
-def _payload(checkout):
+def _invoice_link(value):
+    if not value:
+        return ""
+    parsed = urlsplit(str(value))
+    allowed = {"asaas.com", "www.asaas.com"} if mode() == "production" else {"sandbox.asaas.com"}
+    if (parsed.scheme != "https" or parsed.netloc not in allowed
+            or not re.fullmatch(r"/(?:[A-Za-z0-9]+/)?i/[A-Za-z0-9]+/?", parsed.path)):
+        raise AsaasError("Link de cobrança Asaas inválido.")
+    return str(value)
+
+
+def _status_url(checkout):
     base = settings.GESTTECH_PUBLIC_URL.rstrip("/")
     if not base.startswith("https://") and not settings.DEBUG:
         raise AsaasError("URL pública HTTPS não configurada.")
-    callback = f"{base}/checkout/status?{urlencode({'token': str(checkout.status_token)})}"
+    return f"{base}/checkout/status?{urlencode({'token': str(checkout.status_token)})}"
+
+
+def _payload(checkout):
+    callback = _status_url(checkout)
     label = {
         BillingCheckout.Kind.FIRST_COMPANY: "Gest Tech - primeira empresa",
         BillingCheckout.Kind.EXTRA_COMPANY: "Gest Tech - empresa adicional",
@@ -100,7 +118,7 @@ def _payload(checkout):
     }
 
 
-def provision(checkout):
+def provision(checkout, *, tax_id=None):
     from .billing import BillingProviderError
 
     try:
@@ -113,20 +131,58 @@ def provision(checkout):
         checkout = BillingCheckout.objects.select_for_update().get(pk=checkout.pk)
         if checkout.provider != BillingCheckout.Provider.ASAAS or checkout.payment_environment != environment:
             raise BillingProviderError("Ambiente de pagamento divergente.")
-        if checkout.asaas_checkout_id:
+        if checkout.asaas_checkout_id or checkout.asaas_subscription_id:
             return checkout
         if checkout.checkout_started_at:
             raise BillingProviderError("Compra em conciliação. Contate o suporte.")
         try:
             client = AsaasClient()
-            payload = _payload(checkout)
+            if checkout.payment_method == BillingCheckout.PaymentMethod.PIX:
+                if not tax_id or not re.fullmatch(r"\d{11}|\d{14}", tax_id):
+                    raise AsaasError("Informe CPF ou CNPJ válido para pagar por Pix.", definitive=True)
+                callback_url = _status_url(checkout)
+                payload = None
+            else:
+                payload = _payload(checkout)
         except AsaasError as exc:
             raise BillingProviderError(str(exc)) from None
         checkout.checkout_started_at = timezone.now()
         checkout.save(update_fields=["checkout_started_at", "updated_at"])
     try:
-        response = client.request("POST", "/checkouts", json=payload)
-        checkout_id = str(uuid.UUID(str(response.get("id"))))
+        if checkout.payment_method == BillingCheckout.PaymentMethod.PIX:
+            if checkout.asaas_customer_id:
+                customer_id = checkout.asaas_customer_id
+            else:
+                customer = client.request("POST", "/customers", json={
+                    "name": checkout.user.billing_customer.full_name,
+                    "cpfCnpj": tax_id, "email": checkout.user.email,
+                    "externalReference": str(checkout.pk),
+                })
+                customer_id = str(customer.get("id") or "")
+                if not re.fullmatch(r"cus_[A-Za-z0-9]+", customer_id):
+                    raise AsaasError("Cliente Asaas inválido.")
+                BillingCheckout.objects.filter(pk=checkout.pk).update(asaas_customer_id=customer_id)
+                checkout.asaas_customer_id = customer_id
+            response = client.request("POST", "/subscriptions", json={
+                "customer": customer_id, "billingType": "PIX", "value": float(checkout.amount),
+                "nextDueDate": timezone.localdate().isoformat(), "cycle": "MONTHLY",
+                "description": "Assinatura mensal Gest Tech",
+                "externalReference": str(checkout.pk),
+                "callback": {"successUrl": callback_url, "autoRedirect": True},
+                "pixAutomaticAuthorizationMode": "DISABLED",
+            })
+            subscription_id = str(response.get("id") or "")
+            if (not re.fullmatch(r"sub_[A-Za-z0-9]+", subscription_id)
+                    or response.get("customer") != customer_id
+                    or response.get("billingType") != "PIX"
+                    or response.get("cycle") != "MONTHLY"
+                    or response.get("externalReference") != str(checkout.pk)
+                    or _amount(response.get("value")) != checkout.amount
+                    or response.get("pixAutomaticAuthorizationMode") != "DISABLED"):
+                raise AsaasError("Assinatura Asaas inválida.")
+        else:
+            response = client.request("POST", "/checkouts", json=payload)
+            checkout_id = str(uuid.UUID(str(response.get("id"))))
     except (AsaasError, TypeError, ValueError) as exc:
         definitive = isinstance(exc, AsaasError) and exc.definitive
         BillingCheckout.objects.filter(pk=checkout.pk, status=BillingCheckout.Status.PENDING).update(
@@ -134,9 +190,24 @@ def provision(checkout):
             status=BillingCheckout.Status.PENDING if definitive else BillingCheckout.Status.REVIEW,
         )
         raise BillingProviderError("Não foi possível confirmar o checkout Asaas.", definitive=definitive) from None
-    checkout.asaas_checkout_id = checkout_id
-    checkout.checkout_url = _link(checkout_id)
-    checkout.save(update_fields=["asaas_checkout_id", "checkout_url", "updated_at"])
+    if checkout.payment_method == BillingCheckout.PaymentMethod.PIX:
+        checkout.asaas_subscription_id = subscription_id
+        checkout.save(update_fields=["asaas_customer_id", "asaas_subscription_id", "updated_at"])
+        try:
+            reconcile(checkout.pk)
+            checkout.refresh_from_db()
+        except AsaasError:
+            logger.warning("Primeira cobrança Pix aguarda conciliação.")
+        if not checkout.checkout_url and checkout.status == BillingCheckout.Status.PENDING:
+            try:
+                from .tasks import reconcile_asaas_checkout
+                reconcile_asaas_checkout.apply_async(args=[str(checkout.pk)], countdown=30)
+            except Exception:
+                logger.warning("Tarefa de conciliação Pix não enfileirada.")
+    else:
+        checkout.asaas_checkout_id = checkout_id
+        checkout.checkout_url = _link(checkout_id)
+        checkout.save(update_fields=["asaas_checkout_id", "checkout_url", "updated_at"])
     return checkout
 
 
@@ -168,15 +239,42 @@ def _latest_subscription_payment(client, subscription_id, customer_id, amount):
 def reconcile(checkout_id, *, event_id=None, event_type="reconcile"):
     """Check payment and subscription with Asaas; event body alone never grants access."""
     checkout = BillingCheckout.objects.filter(pk=checkout_id, provider=BillingCheckout.Provider.ASAAS).first()
-    if checkout is None or not checkout.asaas_checkout_id or checkout.payment_environment != mode():
+    if (checkout is None or checkout.payment_environment != mode()
+            or not (checkout.asaas_checkout_id or checkout.asaas_subscription_id)):
         return False
     client = AsaasClient()
-    paid = _confirmed_payment(client, checkout)
-    if event_type == "CHECKOUT_PAID" and paid is None:
-        raise AsaasError("Pagamento Asaas ainda não confirmado.")
     subscription = None
     latest = None
-    if paid:
+    if checkout.payment_method == BillingCheckout.PaymentMethod.PIX:
+        if not checkout.asaas_customer_id or not checkout.asaas_subscription_id:
+            raise AsaasError("Assinatura Pix sem cliente Asaas.")
+        subscription = client.request("GET", f"/subscriptions/{checkout.asaas_subscription_id}")
+        if (subscription.get("id") != checkout.asaas_subscription_id
+                or subscription.get("customer") != checkout.asaas_customer_id
+                or subscription.get("billingType") != "PIX"
+                or subscription.get("cycle") != "MONTHLY"
+                or subscription.get("externalReference") != str(checkout.pk)
+                or _amount(subscription.get("value")) != checkout.amount):
+            raise AsaasError("Dados da assinatura Pix divergentes.")
+        result = client.request("GET", "/payments", params={"subscription": checkout.asaas_subscription_id, "limit": 100})
+        rows = result.get("data")
+        if not isinstance(rows, list) or result.get("hasMore"):
+            raise AsaasError("Cobranças Pix não conciliadas.")
+        if any(not isinstance(row, dict) or row.get("subscription") != checkout.asaas_subscription_id
+               or row.get("customer") != checkout.asaas_customer_id
+               or row.get("billingType") != "PIX" or _amount(row.get("value")) != checkout.amount for row in rows):
+            raise AsaasError("Cobranças Pix divergentes.")
+        latest = max(rows, key=lambda row: (str(row.get("dueDate") or ""), str(row.get("id") or "")), default=None)
+        paid = max((row for row in rows if row.get("status") in {"CONFIRMED", "RECEIVED"}),
+                   key=lambda row: (str(row.get("dueDate") or ""), str(row.get("id") or "")), default=None)
+        invoice = _invoice_link(latest.get("invoiceUrl")) if latest and latest.get("status") in {"PENDING", "OVERDUE"} else ""
+    else:
+        if not checkout.asaas_checkout_id:
+            raise AsaasError("Checkout Asaas ausente.")
+        paid = _confirmed_payment(client, checkout)
+        if event_type == "CHECKOUT_PAID" and paid is None:
+            raise AsaasError("Pagamento Asaas ainda não confirmado.")
+    if paid and checkout.payment_method == BillingCheckout.PaymentMethod.CREDIT_CARD:
         subscription = client.request("GET", f"/subscriptions/{paid['subscription']}")
         if (str(subscription.get("id")) != str(paid["subscription"])
                 or subscription.get("cycle") != "MONTHLY"
@@ -190,6 +288,8 @@ def reconcile(checkout_id, *, event_id=None, event_type="reconcile"):
         checkout = BillingCheckout.objects.select_for_update().get(pk=checkout_id)
         if event_id and BillingEvent.objects.filter(event_id=event_id).exists():
             return True
+        if checkout.payment_method == BillingCheckout.PaymentMethod.PIX:
+            checkout.checkout_url = invoice
         if paid and subscription.get("status") == "ACTIVE":
             if checkout.asaas_subscription_id and checkout.asaas_subscription_id != paid["subscription"]:
                 raise AsaasError("Assinatura Asaas divergente.")
@@ -225,7 +325,7 @@ def reconcile(checkout_id, *, event_id=None, event_type="reconcile"):
             checkout.status = BillingCheckout.Status.REVOKED
             if checkout.kind in {BillingCheckout.Kind.FIRST_COMPANY, BillingCheckout.Kind.EXTRA_COMPANY}:
                 Company.objects.filter(pk=checkout.company_id).update(billing_status=Company.BillingStatus.SUSPENDED)
-        checkout.save(update_fields=["asaas_subscription_id", "last_payment_id", "last_due_date", "overdue_since", "status", "paid_at", "updated_at"])
+        checkout.save(update_fields=["asaas_subscription_id", "last_payment_id", "last_due_date", "overdue_since", "checkout_url", "status", "paid_at", "updated_at"])
         if checkout.kind == BillingCheckout.Kind.EXTRA_UNIT and checkout.status == BillingCheckout.Status.PAID and not checkout.business_unit_id:
             from django.utils.text import slugify
             from .business_units import create_unit

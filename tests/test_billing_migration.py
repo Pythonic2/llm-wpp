@@ -13,7 +13,7 @@ from saas.models import BillingCheckout, BillingCustomer, BillingEvent, Company,
 @pytest.mark.django_db(transaction=True)
 def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
     before = ("saas", "0027_mercado_pago_checkout")
-    latest = ("saas", "0036_asaas_only")
+    latest = ("saas", "0037_billing_pix_method")
     executor = MigrationExecutor(connection)
     executor.migrate([before])
     historical = executor.loader.project_state([before]).apps
@@ -62,7 +62,7 @@ def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
 @pytest.mark.django_db(transaction=True)
 def test_new_migration_links_existing_numbers_to_default_unit():
     before = ("saas", "0030_remove_old_billing_profile")
-    latest = ("saas", "0036_asaas_only")
+    latest = ("saas", "0037_billing_pix_method")
     executor = MigrationExecutor(connection)
     executor.migrate([before])
     historical = executor.loader.project_state([before]).apps
@@ -83,7 +83,7 @@ def test_new_migration_links_existing_numbers_to_default_unit():
 @pytest.mark.django_db(transaction=True)
 def test_asaas_only_migration_removes_unpaid_legacy_and_fails_for_paid():
     before = ("saas", "0034_billingcheckout_asaas_checkout_id_and_more")
-    latest = ("saas", "0036_asaas_only")
+    latest = ("saas", "0037_billing_pix_method")
     MigrationExecutor(connection).migrate([before])
     historical = MigrationExecutor(connection).loader.project_state([before]).apps
     User = historical.get_model(*settings.AUTH_USER_MODEL.split("."))
@@ -108,5 +108,6 @@ def test_asaas_only_migration_removes_unpaid_legacy_and_fails_for_paid():
         MigrationExecutor(connection).migrate([latest])
         assert not BillingCheckout.objects.filter(pk=pending.pk).exists()
         assert BillingCheckout._meta.get_field("provider").default == "asaas"
+        assert BillingCheckout._meta.get_field("payment_method").default == "credit_card"
     finally:
         MigrationExecutor(connection).migrate([latest])

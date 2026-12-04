@@ -269,6 +269,7 @@ def test_only_superuser_can_edit_and_request_deletion_of_billing_history(client,
         "user": str(checkout.user_id), "company": str(checkout.company_id),
         "kind": checkout.kind, "status": BillingCheckout.Status.REVIEW,
         "amount": "249.90", "provider": checkout.provider,
+        "payment_method": checkout.payment_method,
         "payment_environment": checkout.payment_environment,
         "_save": "Salvar",
     }).status_code == 302
