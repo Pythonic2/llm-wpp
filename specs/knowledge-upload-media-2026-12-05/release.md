@@ -1,0 +1,8 @@
+# Registro da publicação — 05/12/2026
+
+- Correção: o serviço `worker` recebeu o mesmo volume `saas_media_data` em `/app/media` que backend e agendador. O arquivo relatado está legível no worker. As três instâncias executam a imagem backend `sha256:ea1157826bb221bde41fba735ef874b948cb312cda055a66c7f47bf32352464c`.
+- Interface: o container `front-saas-frontend-1` executa a imagem `sha256:e6a42724884019f3cd31c745664139baa1c8caa5eabe26b1c6cb748df2256054`. O Nginx passou no teste de configuração e a página inicial respondeu localmente.
+- Gates: conexão PostgreSQL e migration `saas.0037_billing_pix_method` confirmadas; dump privado recuperável e Compose anteriores preservados nos caminhos registrados em `plan.md`. Testes focados de upload/reprocessamento, `manage.py check`, `makemigrations --check` e verificações de Compose passaram.
+- Reprocessamento: após autorização específica, uma nova consulta mostrou que o ID 16 já não existia. O ID 17 pertence à mesma empresa e está `ready` com seis trechos, porém aponta para outro arquivo; nenhum documento foi reenfileirado. O arquivo antigo continua no volume, sem registro correspondente no banco. Não foi apagado.
+- Verificação externa: o endereço público configurado retornou HTTP 403 ao ser consultado a partir do Raspberry. A página foi validada pela resposta local do container; a consulta externa não comprova a experiência pública por esse caminho.
+- Recuperação: restaurar o Compose anterior da stack correspondente e recriar somente o serviço afetado com seu digest anterior; o dump privado preservado é o ponto de recuperação de dados. Nenhuma restauração foi executada.
