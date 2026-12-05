@@ -163,6 +163,7 @@ services:
     networks:
       - pi_default
     volumes:
+      - media_data:/app/media
       - type: bind
         source: /home/pi/gesttech-secrets/whatsapp.env
         target: /app/.env
