@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 import httpx
+from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -186,12 +187,34 @@ def test_ai_usage_summary_is_tenant_scoped(tenant_data):
         input_tokens=900, output_tokens=10, total_tokens=910, estimated_cost_usd="0.00091000",
     )
     path = company_url(tenant_data["company"].pk, "ai/usage/")
-    response = api_client(tenant_data["user"]).get(path)
+    superuser = get_user_model().objects.create_superuser("usage-admin", "usage-admin@example.com", "test")
+    response = api_client(superuser).get(path)
     assert response.status_code == 200
     assert response.data["calls"] == 1
     assert response.data["total_tokens"] == 120
     assert response.data["estimated_cost_usd"] == "0.00012000"
+    assert api_client(tenant_data["user"]).get(path).status_code == 403
+    membership = Membership.objects.get(company=tenant_data["company"], user=tenant_data["user"])
+    membership.role = Membership.Role.OWNER
+    membership.save(update_fields=["role"])
+    assert api_client(tenant_data["user"]).get(path).status_code == 403
     assert api_client(tenant_data["other"]).get(path).status_code == 404
+    assert api_client(superuser).get(company_url(tenant_data["company_b"].pk, "ai/usage/")).data["total_tokens"] == 910
+
+
+def test_ai_preview_checklist_exposes_only_boolean_to_company_admin(tenant_data):
+    path = company_url(tenant_data["company"].pk)
+    admin = api_client(tenant_data["user"])
+    assert admin.get(path).data["has_ai_preview"] is False
+    AIUsageEvent.objects.create(company=tenant_data["company"], model_name="gemini-test", purpose="ai_preview")
+    assert admin.get(path).data["has_ai_preview"] is True
+    assert api_client(tenant_data["other"]).get(company_url(tenant_data["company_b"].pk)).data["has_ai_preview"] is False
+
+
+def test_session_identifies_system_superuser(tenant_data):
+    superuser = get_user_model().objects.create_superuser("session-admin", "session-admin@example.com", "test")
+    assert api_client(superuser).get("/api/v1/auth/me/").data["user"]["is_superuser"] is True
+    assert api_client(tenant_data["user"]).get("/api/v1/auth/me/").data["user"]["is_superuser"] is False
 
 
 def test_admin_can_enable_hot_lead_notifications(tenant_data):

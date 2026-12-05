@@ -40,7 +40,7 @@ from .api_serializers import (
     MembershipSerializer,
     MessageSerializer,
     OrderSerializer,
-    UserSerializer,
+    SessionUserSerializer,
     WhatsAppNumberSerializer,
 )
 from .models import (
@@ -163,7 +163,7 @@ class LoginView(APIView):
                 {**CompanySerializer(company).data, "role": "owner"}
                 for company in accessible_companies()
             ]
-        return Response({"user": UserSerializer(user).data, "companies": companies})
+        return Response({"user": SessionUserSerializer(user).data, "companies": companies})
 
 
 class LogoutView(APIView):
@@ -179,7 +179,7 @@ class RefreshView(APIView):
 
     def post(self, request):
         request.session.cycle_key()
-        return Response({"user": UserSerializer(request.user).data})
+        return Response({"user": SessionUserSerializer(request.user).data})
 
 
 class MeView(APIView):
@@ -196,7 +196,7 @@ class MeView(APIView):
                 {**CompanySerializer(company).data, "role": "owner"}
                 for company in accessible_companies()
             ]
-        return Response({"user": UserSerializer(request.user).data, "companies": companies})
+        return Response({"user": SessionUserSerializer(request.user).data, "companies": companies})
 
 
 class CompanyListView(APIView):
@@ -232,6 +232,7 @@ class CompanyDetailView(APIView):
         if membership is None or membership.role in {Membership.Role.OWNER, Membership.Role.ADMIN}:
             data["estimated_tax_percent"] = company.estimated_tax_percent
             data["desired_margin_percent"] = company.desired_margin_percent
+            data["has_ai_preview"] = AIUsageEvent.objects.filter(company=company, purpose="ai_preview").exists()
         data["role"] = membership.role if membership else "owner"
         data["integrations"] = {
             "whatsapp_configured": WhatsAppNumber.objects.filter(
@@ -292,6 +293,8 @@ class AIUsageSummaryView(APIView):
 
     def get(self, request, company_id):
         company, _ = _company_for_request(request, company_id, "admin")
+        if not request.user.is_superuser:
+            raise PermissionDenied("Consumo de IA disponível apenas ao administrador do sistema.")
         days = request.query_params.get("days", "30")
         if days not in {"7", "30", "90"}:
             raise ValidationError({"days": "Escolha 7, 30 ou 90 dias."})
