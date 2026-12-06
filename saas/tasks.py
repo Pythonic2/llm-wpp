@@ -112,8 +112,8 @@ def _catalog_order_items(conversation, source, items):
     return unit.pk, canonical
 
 
-def _direct_service_order_item(conversation, source):
-    """Resolve a direct service request only when its catalog name starts uniquely."""
+def _direct_service_order_unit(conversation, source):
+    """Recognize a direct request for an active service in this business unit."""
     normalized = _normalized_catalog_name(source.text)
     if re.search(r"\b(?:nao|nunca|jamais)\b", normalized):
         return None
@@ -150,13 +150,7 @@ def _direct_service_order_item(conversation, source):
         )
         if direct_request:
             matches.append(item)
-    if len(matches) != 1:
-        return None
-    head = _normalized_catalog_name(matches[0].name).split()[0]
-    catalog_names = [_normalized_catalog_name(item.name).split() for item in catalog]
-    if sum(bool(parts) and parts[0] == head for parts in catalog_names) != 1:
-        return None
-    return matches[0]
+    return unit if matches else None
 
 
 def _prepare_direct_service_order(conversation):
@@ -177,18 +171,18 @@ def _prepare_direct_service_order(conversation):
         or (latest_order.source_message_id is not None and source.pk <= latest_order.source_message_id)
     ):
         return None
-    item = _direct_service_order_item(conversation, source)
-    if item is None:
+    unit = _direct_service_order_unit(conversation, source)
+    if unit is None:
         return None
     order, created = Order.objects.get_or_create(
         company_id=conversation.company_id,
         conversation=conversation,
         source_message=source,
         defaults={
-            "business_unit_id": item.business_unit_id,
-            "items": [{"catalog_item_id": str(item.pk), "name": item.name, "quantity": "", "unit_price": None}],
+            "business_unit_id": unit.pk,
+            "items": [],
             "total": None,
-            "summary": "Solicitação de serviço; confirmar escopo e preço antes da aprovação.",
+            "summary": "Solicitação de serviço; associar o item do catálogo e confirmar escopo e preço.",
         },
     )
     if created:
@@ -466,6 +460,8 @@ def _pending_order_notification_text(order):
     ]
     for item in order.items:
         lines.append(f"• {item.get('quantity') or 'Quantidade não informada'} — {item.get('name', 'Item')}")
+    if not order.items:
+        lines.append("• Item do catálogo: selecionar antes da aprovação")
     if order.total is not None:
         lines.append(f"Valor informado: R$ {order.total}")
     if order.requested_for:

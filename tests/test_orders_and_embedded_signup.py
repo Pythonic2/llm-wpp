@@ -2,12 +2,13 @@ from unittest.mock import Mock, patch
 
 import pytest
 from cryptography.fernet import Fernet
+from django.contrib.auth import get_user_model
 from django.urls import reverse
 from django.utils import timezone
 import httpx
 
 from saas.meta import access_token_for_number, encrypt_access_token
-from saas.models import Message, Order, OrderStatusEvent
+from saas.models import BusinessUnit, CatalogItem, Membership, Message, Order, OrderStatusEvent
 
 
 def test_number_token_is_encrypted_and_can_be_opened(settings):
@@ -35,6 +36,62 @@ def test_order_list_is_tenant_isolated(client, tenant_data):
     assert response.status_code == 200
     assert [item["id"] for item in response.json()["results"]] == [str(order.pk)]
     assert str(other_order.pk) not in str(response.json())
+
+
+@pytest.mark.django_db
+def test_pending_order_requires_human_catalog_selection_before_approval(client, tenant_data):
+    unit = tenant_data["company"].business_units.get(is_default=True)
+    item = CatalogItem.objects.create(
+        company=tenant_data["company"], business_unit=unit,
+        name="Higienização de estofados", kind=CatalogItem.Kind.SERVICE,
+    )
+    order = Order.objects.create(
+        company=tenant_data["company"], business_unit=unit,
+        conversation=tenant_data["conversation"], items=[],
+    )
+    client.force_login(tenant_data["user"])
+    approve = reverse("api-order-decision", args=[tenant_data["company"].pk, order.pk, "approve"])
+    assert client.post(approve).status_code == 400
+    detail = reverse("api-order-detail", args=[tenant_data["company"].pk, order.pk])
+    response = client.patch(detail, {"catalog_item_id": str(item.pk)}, content_type="application/json")
+    assert response.status_code == 200
+    order.refresh_from_db()
+    assert order.items == [{"catalog_item_id": str(item.pk), "name": item.name, "quantity": "", "unit_price": None}]
+    assert order.total is None
+    assert order.status == Order.Status.PENDING
+
+
+@pytest.mark.django_db
+def test_order_item_assignment_rejects_other_company_unit_inactive_and_decided(client, tenant_data):
+    unit = tenant_data["company"].business_units.get(is_default=True)
+    other_unit = BusinessUnit.objects.create(company=tenant_data["company"], name="Outra", slug="outra")
+    item = CatalogItem.objects.create(company=tenant_data["company"], business_unit=unit, name="Higienização", kind=CatalogItem.Kind.SERVICE)
+    wrong_unit = CatalogItem.objects.create(company=tenant_data["company"], business_unit=other_unit, name="Outro serviço", kind=CatalogItem.Kind.SERVICE)
+    foreign = CatalogItem.objects.create(company=tenant_data["company_b"], business_unit=tenant_data["company_b"].business_units.get(is_default=True), name="Estrangeiro", kind=CatalogItem.Kind.SERVICE)
+    inactive = CatalogItem.objects.create(company=tenant_data["company"], business_unit=unit, name="Inativo", kind=CatalogItem.Kind.SERVICE, is_active=False)
+    order = Order.objects.create(company=tenant_data["company"], business_unit=unit, conversation=tenant_data["conversation"], items=[])
+    detail = reverse("api-order-detail", args=[tenant_data["company"].pk, order.pk])
+    client.force_login(tenant_data["user"])
+    for candidate in (wrong_unit, foreign, inactive):
+        assert client.patch(detail, {"catalog_item_id": str(candidate.pk)}, content_type="application/json").status_code == 400
+    assert client.patch(detail, {"catalog_item_id": str(item.pk)}, content_type="application/json").status_code == 200
+    order.status = Order.Status.REJECTED
+    order.save(update_fields=["status"])
+    assert client.patch(detail, {"catalog_item_id": str(item.pk)}, content_type="application/json").status_code == 400
+
+
+@pytest.mark.django_db
+def test_order_item_assignment_requires_admin_and_single_pending_item(client, tenant_data):
+    unit = tenant_data["company"].business_units.get(is_default=True)
+    item = CatalogItem.objects.create(company=tenant_data["company"], business_unit=unit, name="Higienização", kind=CatalogItem.Kind.SERVICE)
+    order = Order.objects.create(company=tenant_data["company"], business_unit=unit, conversation=tenant_data["conversation"], items=[{"name": "Um"}, {"name": "Dois"}])
+    detail = reverse("api-order-detail", args=[tenant_data["company"].pk, order.pk])
+    agent = get_user_model().objects.create_user("order-agent", password="test")
+    Membership.objects.create(company=tenant_data["company"], user=agent, role=Membership.Role.AGENT)
+    client.force_login(agent)
+    assert client.patch(detail, {"catalog_item_id": str(item.pk)}, content_type="application/json").status_code == 403
+    client.force_login(tenant_data["user"])
+    assert client.patch(detail, {"catalog_item_id": str(item.pk)}, content_type="application/json").status_code == 400
 
 
 @pytest.mark.django_db
@@ -96,7 +153,7 @@ def test_rejection_notice_uses_customer_language_without_internal_id(send, clien
 @pytest.mark.django_db
 @patch("saas.api.send_whatsapp_text")
 def test_order_approval_outside_window_keeps_decision_and_blocks_notice(send, client, tenant_data):
-    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"])
+    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"], items=[{"name": "Serviço"}])
     client.force_login(tenant_data["user"])
     url = reverse("api-order-decision", args=[tenant_data["company"].pk, order.pk, "approve"])
     response = client.post(url)
@@ -116,7 +173,7 @@ def test_order_notice_definitive_failure_can_be_retried_without_new_message(send
         external_id="wamid.order-retry-inbound", direction=Message.Direction.INBOUND,
         sent_at=timezone.now(),
     )
-    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"])
+    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"], items=[{"name": "Serviço"}])
     send.side_effect = [httpx.HTTPStatusError(
         "Meta rejected", request=httpx.Request("POST", "https://graph.facebook.com"),
         response=httpx.Response(400),
@@ -171,7 +228,7 @@ def test_order_notice_timeout_is_unknown_and_never_retried_blindly(send, client,
         external_id="wamid.order-timeout-inbound", direction=Message.Direction.INBOUND,
         sent_at=timezone.now(),
     )
-    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"])
+    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"], items=[{"name": "Serviço"}])
     client.force_login(tenant_data["user"])
     base = [tenant_data["company"].pk, order.pk]
     first = client.post(reverse("api-order-decision", args=[*base, "approve"]))

@@ -227,26 +227,24 @@ def test_direct_service_request_prepares_one_order_when_analysis_misses_it(
     order = Order.objects.get(conversation=tenant_data["conversation"])
     assert order.status == Order.Status.PENDING
     assert order.source_message_id == source.pk
-    assert order.items == [{"catalog_item_id": str(service.pk), "name": service.name, "quantity": "", "unit_price": None}]
+    assert order.items == []
+    assert order.business_unit_id == service.business_unit_id
     assert order.total is None
     notify.assert_called_once()
 
 
-@pytest.mark.parametrize("request_text,ambiguous,kind", [
-    ("Quanto custa uma higienização?", False, CatalogItem.Kind.SERVICE),
-    ("Não quero uma higienização", False, CatalogItem.Kind.SERVICE),
-    ("Quero saber sobre higienização", False, CatalogItem.Kind.SERVICE),
-    ("Meu vizinho disse quero uma higienização", False, CatalogItem.Kind.SERVICE),
-    ("Quero uma higienização", True, CatalogItem.Kind.SERVICE),
-    ("Quero uma higienização", False, CatalogItem.Kind.PRODUCT),
+@pytest.mark.parametrize("request_text,kind", [
+    ("Quanto custa uma higienização?", CatalogItem.Kind.SERVICE),
+    ("Não quero uma higienização", CatalogItem.Kind.SERVICE),
+    ("Quero saber sobre higienização", CatalogItem.Kind.SERVICE),
+    ("Meu vizinho disse quero uma higienização", CatalogItem.Kind.SERVICE),
+    ("Quero uma higienização", CatalogItem.Kind.PRODUCT),
 ])
 @patch("saas.tasks.analyze_sales_conversation")
-def test_direct_service_request_rejects_quote_negation_ambiguity_and_products(
-    analysis, tenant_data, request_text, ambiguous, kind,
+def test_direct_service_request_rejects_quote_negation_and_products(
+    analysis, tenant_data, request_text, kind,
 ):
     catalog_item(tenant_data, "Higienização de estofados", kind=kind)
-    if ambiguous:
-        catalog_item(tenant_data, "Higienização de colchões", kind=CatalogItem.Kind.SERVICE)
     inbound(tenant_data, "wamid.service.no-order", request_text)
     analysis.return_value = {
         "temperature": "warm", "score": 55, "summary": "Interesse",
@@ -255,6 +253,23 @@ def test_direct_service_request_rejects_quote_negation_ambiguity_and_products(
     }
     analyze_conversation.run(tenant_data["conversation"].pk)
     assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+
+
+@patch("saas.tasks.analyze_sales_conversation")
+def test_ambiguous_service_request_waits_for_human_catalog_selection(analysis, tenant_data):
+    catalog_item(tenant_data, "Higienização de estofados", kind=CatalogItem.Kind.SERVICE)
+    catalog_item(tenant_data, "Higienização de colchões", kind=CatalogItem.Kind.SERVICE)
+    source = inbound(tenant_data, "wamid.service.ambiguous", "Quero uma higienização")
+    analysis.return_value = {
+        "temperature": "hot", "score": 85, "summary": "Solicitação de serviço",
+        "buying_signals": [], "objections": [], "recommended_action": "Revisar item",
+        "order_requested": False, "order_source_message_id": None, "order": {"items": []},
+    }
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    order = Order.objects.get(conversation=tenant_data["conversation"])
+    assert order.source_message_id == source.pk
+    assert order.items == []
+    assert order.status == Order.Status.PENDING
 
 
 @pytest.mark.parametrize("unavailable", ["inactive", "other_unit"])

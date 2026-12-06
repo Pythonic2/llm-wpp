@@ -37,7 +37,7 @@ class UserSerializer(serializers.ModelSerializer):
 
 class SessionUserSerializer(UserSerializer):
     class Meta(UserSerializer.Meta):
-        fields = UserSerializer.Meta.fields + ("is_superuser",)
+        fields = UserSerializer.Meta.fields + ("is_superuser", "is_staff")
 
 
 class MembershipSerializer(serializers.ModelSerializer):

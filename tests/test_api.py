@@ -194,6 +194,9 @@ def test_ai_usage_summary_is_tenant_scoped(tenant_data):
     assert response.data["total_tokens"] == 120
     assert response.data["estimated_cost_usd"] == "0.00012000"
     assert api_client(tenant_data["user"]).get(path).status_code == 403
+    staff = get_user_model().objects.create_user("usage-staff", password="test", is_staff=True)
+    Membership.objects.create(company=tenant_data["company"], user=staff, role=Membership.Role.ADMIN)
+    assert api_client(staff).get(path).status_code == 200
     membership = Membership.objects.get(company=tenant_data["company"], user=tenant_data["user"])
     membership.role = Membership.Role.OWNER
     membership.save(update_fields=["role"])
@@ -214,7 +217,30 @@ def test_ai_preview_checklist_exposes_only_boolean_to_company_admin(tenant_data)
 def test_session_identifies_system_superuser(tenant_data):
     superuser = get_user_model().objects.create_superuser("session-admin", "session-admin@example.com", "test")
     assert api_client(superuser).get("/api/v1/auth/me/").data["user"]["is_superuser"] is True
+    assert api_client(superuser).get("/api/v1/auth/me/").data["user"]["is_staff"] is True
     assert api_client(tenant_data["user"]).get("/api/v1/auth/me/").data["user"]["is_superuser"] is False
+    assert api_client(tenant_data["user"]).get("/api/v1/auth/me/").data["user"]["is_staff"] is False
+
+
+def test_coexistence_reports_cloud_api_configured_during_history_sync(tenant_data):
+    number = tenant_data["number"]
+    number.connection_mode = "coexistence"
+    number.connection_state = "syncing"
+    number.connected_at = timezone.now()
+    number.access_token_encrypted = "encrypted-test-token"
+    number.save(update_fields=["connection_mode", "connection_state", "connected_at", "access_token_encrypted"])
+    path = company_url(tenant_data["company"].pk)
+    integration = api_client(tenant_data["user"]).get(path).data["integrations"]
+    assert integration["whatsapp_configured"] is True
+    assert integration["whatsapp_connection_mode"] == "coexistence"
+    assert integration["whatsapp_connection_state"] == "syncing"
+    number.access_token_encrypted = ""
+    number.save(update_fields=["access_token_encrypted"])
+    assert api_client(tenant_data["user"]).get(path).data["integrations"]["whatsapp_configured"] is False
+    number.access_token_encrypted = "encrypted-test-token"
+    number.connection_state = "disconnected"
+    number.save(update_fields=["access_token_encrypted", "connection_state"])
+    assert api_client(tenant_data["user"]).get(path).data["integrations"]["whatsapp_configured"] is False
 
 
 def test_admin_can_enable_hot_lead_notifications(tenant_data):

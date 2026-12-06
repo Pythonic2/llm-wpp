@@ -47,6 +47,7 @@ from .models import (
     Company,
     AIUsageEvent,
     BusinessUnitEvent,
+    CatalogItem,
     Contact,
     Conversation,
     FollowUpAttempt,
@@ -234,11 +235,15 @@ class CompanyDetailView(APIView):
             data["desired_margin_percent"] = company.desired_margin_percent
             data["has_ai_preview"] = AIUsageEvent.objects.filter(company=company, purpose="ai_preview").exists()
         data["role"] = membership.role if membership else "owner"
+        connected_number = WhatsAppNumber.objects.filter(
+            company=company, is_active=True, connected_at__isnull=False,
+            connection_mode__in=("cloud_api", "coexistence"),
+            connection_state__in=("connected", "syncing", "sync_failed", "history_declined"),
+        ).exclude(access_token_encrypted="").order_by("-connected_at").first()
         data["integrations"] = {
-            "whatsapp_configured": WhatsAppNumber.objects.filter(
-                company=company, is_active=True,
-                connection_state="connected",
-            ).exists(),
+            "whatsapp_configured": connected_number is not None,
+            "whatsapp_connection_mode": connected_number.connection_mode if connected_number else None,
+            "whatsapp_connection_state": connected_number.connection_state if connected_number else None,
             "gemini_configured": bool(settings.GEMINI_API_KEY),
             "webhook_path": "/api/webhooks/whatsapp/",
         }
@@ -293,7 +298,7 @@ class AIUsageSummaryView(APIView):
 
     def get(self, request, company_id):
         company, _ = _company_for_request(request, company_id, "admin")
-        if not request.user.is_superuser:
+        if not (request.user.is_superuser or request.user.is_staff):
             raise PermissionDenied("Consumo de IA disponível apenas ao administrador do sistema.")
         days = request.query_params.get("days", "30")
         if days not in {"7", "30", "90"}:
@@ -819,6 +824,36 @@ class OrderDetailView(APIView):
         )
         return Response(OrderSerializer(order).data)
 
+    def patch(self, request, company_id, order_id):
+        company, _ = _company_for_request(request, company_id, "admin")
+        if not isinstance(request.data, dict) or set(request.data) != {"catalog_item_id"}:
+            raise ValidationError({"catalog_item_id": "Selecione um item do catálogo."})
+        try:
+            item_id = uuid.UUID(str(request.data["catalog_item_id"]))
+        except (TypeError, ValueError):
+            raise ValidationError({"catalog_item_id": "Identificador inválido."})
+        with transaction.atomic():
+            order = generics.get_object_or_404(
+                Order.objects.select_for_update().select_related("conversation__contact"),
+                company=company, pk=order_id,
+            )
+            if order.status != Order.Status.PENDING:
+                raise ValidationError({"detail": "Este pedido já foi decidido."})
+            if len(order.items) > 1:
+                raise ValidationError({"detail": "Este pedido tem vários itens; revise cada item na conversa."})
+            unit = resolve_unit(company, order.business_unit_id or order.conversation.business_unit_id)
+            item = CatalogItem.objects.filter(
+                pk=item_id, company=company, business_unit=unit, is_active=True,
+            ).first()
+            if item is None:
+                raise ValidationError({"catalog_item_id": "Item não disponível nesta empresa e unidade."})
+            quantity = str(order.items[0].get("quantity") or "")[:100] if order.items and isinstance(order.items[0], dict) else ""
+            order.items = [{"catalog_item_id": str(item.pk), "name": item.name, "quantity": quantity, "unit_price": None}]
+            order.business_unit = unit
+            order.total = None
+            order.save(update_fields=("items", "business_unit", "total", "updated_at"))
+        return Response(OrderSerializer(order).data)
+
 
 def _definitive_whatsapp_failure(exc):
     """Only a client-side rejection proves that Meta did not accept the send."""
@@ -931,6 +966,8 @@ class OrderDecisionView(APIView):
             )
             if order.status != Order.Status.PENDING:
                 raise ValidationError({"detail": "Este pedido já foi decidido."})
+            if target == Order.Status.APPROVED and not order.items:
+                raise ValidationError({"detail": "Associe um item do catálogo antes de aprovar."})
             previous = order.status
             order.status = target
             order.approved_by = request.user
