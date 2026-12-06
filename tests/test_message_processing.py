@@ -209,6 +209,91 @@ def test_ai_order_requires_active_catalog_item_and_ignores_generated_price(
     notify.assert_called_once()
 
 
+@patch("saas.tasks.notify_pending_order.delay")
+@patch("saas.tasks.analyze_sales_conversation")
+def test_direct_service_request_prepares_one_order_when_analysis_misses_it(
+    analysis, notify, tenant_data, django_capture_on_commit_callbacks,
+):
+    service = catalog_item(tenant_data, "Higienização de estofados", kind=CatalogItem.Kind.SERVICE)
+    source = inbound(tenant_data, "wamid.service.request", "Quero uma higienização")
+    analysis.return_value = {
+        "temperature": "hot", "score": 90, "summary": "Interesse no serviço",
+        "buying_signals": [], "objections": [], "recommended_action": "Confirmar escopo",
+        "order_requested": False, "order_source_message_id": None, "order": {"items": []},
+    }
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    order = Order.objects.get(conversation=tenant_data["conversation"])
+    assert order.status == Order.Status.PENDING
+    assert order.source_message_id == source.pk
+    assert order.items == [{"catalog_item_id": str(service.pk), "name": service.name, "quantity": "", "unit_price": None}]
+    assert order.total is None
+    notify.assert_called_once()
+
+
+@pytest.mark.parametrize("request_text,ambiguous,kind", [
+    ("Quanto custa uma higienização?", False, CatalogItem.Kind.SERVICE),
+    ("Não quero uma higienização", False, CatalogItem.Kind.SERVICE),
+    ("Quero saber sobre higienização", False, CatalogItem.Kind.SERVICE),
+    ("Meu vizinho disse quero uma higienização", False, CatalogItem.Kind.SERVICE),
+    ("Quero uma higienização", True, CatalogItem.Kind.SERVICE),
+    ("Quero uma higienização", False, CatalogItem.Kind.PRODUCT),
+])
+@patch("saas.tasks.analyze_sales_conversation")
+def test_direct_service_request_rejects_quote_negation_ambiguity_and_products(
+    analysis, tenant_data, request_text, ambiguous, kind,
+):
+    catalog_item(tenant_data, "Higienização de estofados", kind=kind)
+    if ambiguous:
+        catalog_item(tenant_data, "Higienização de colchões", kind=CatalogItem.Kind.SERVICE)
+    inbound(tenant_data, "wamid.service.no-order", request_text)
+    analysis.return_value = {
+        "temperature": "warm", "score": 55, "summary": "Interesse",
+        "buying_signals": [], "objections": [], "recommended_action": "Responder",
+        "order_requested": False, "order_source_message_id": None, "order": {"items": []},
+    }
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+
+
+@pytest.mark.parametrize("unavailable", ["inactive", "other_unit"])
+@patch("saas.tasks.analyze_sales_conversation")
+def test_direct_service_request_requires_active_service_in_conversation_unit(
+    analysis, tenant_data, unavailable,
+):
+    if unavailable == "inactive":
+        catalog_item(tenant_data, "Higienização de estofados", kind=CatalogItem.Kind.SERVICE, is_active=False)
+    else:
+        other_unit = BusinessUnit.objects.create(company=tenant_data["company"], name="Outra", slug="outra")
+        catalog_item(tenant_data, "Higienização de estofados", kind=CatalogItem.Kind.SERVICE, business_unit=other_unit)
+    inbound(tenant_data, "wamid.service.unavailable", "Quero uma higienização")
+    analysis.return_value = {
+        "temperature": "hot", "score": 85, "summary": "Solicitação de serviço",
+        "buying_signals": [], "objections": [], "recommended_action": "Verificar",
+        "order_requested": False, "order_source_message_id": None, "order": {"items": []},
+    }
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+
+
+@patch("saas.tasks.analyze_sales_conversation")
+def test_direct_service_request_ignores_old_imported_message(analysis, tenant_data):
+    from datetime import timedelta
+
+    catalog_item(tenant_data, "Higienização de estofados", kind=CatalogItem.Kind.SERVICE)
+    source = inbound(tenant_data, "wamid.service.history", "Quero uma higienização")
+    source.sent_at = timezone.now() - timedelta(days=2)
+    source.save(update_fields=["sent_at"])
+    analysis.return_value = {
+        "temperature": "warm", "score": 50, "summary": "Histórico",
+        "buying_signals": [], "objections": [], "recommended_action": "Revisar",
+        "order_requested": False, "order_source_message_id": None, "order": {"items": []},
+    }
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+
+
 @pytest.mark.parametrize("catalog_case", ["unrelated", "wrong_source", "inactive", "other_company", "other_unit", "ambiguous"])
 @patch("saas.tasks.notify_pending_order.delay")
 @patch("saas.tasks.analyze_sales_conversation")

@@ -112,6 +112,90 @@ def _catalog_order_items(conversation, source, items):
     return unit.pk, canonical
 
 
+def _direct_service_order_item(conversation, source):
+    """Resolve a direct service request only when its catalog name starts uniquely."""
+    normalized = _normalized_catalog_name(source.text)
+    if re.search(r"\b(?:nao|nunca|jamais)\b", normalized):
+        return None
+    if not re.match(
+        r"^(?:(?:oi|ola|bom dia|boa tarde|boa noite)\s+)?"
+        r"(?:quero|gostaria de|preciso de|vou|vamos|pode|podem)\b",
+        normalized,
+    ):
+        return None
+    unit_filter = {"pk": conversation.business_unit_id} if conversation.business_unit_id else {"is_default": True}
+    unit = BusinessUnit.objects.select_for_update().filter(
+        company_id=conversation.company_id, is_active=True, **unit_filter,
+    ).first()
+    if unit is None:
+        return None
+    catalog = list(CatalogItem.objects.select_for_update().filter(
+        company_id=conversation.company_id, business_unit_id=unit.pk, is_active=True,
+    ))
+    matches = []
+    for item in catalog:
+        if item.kind != CatalogItem.Kind.SERVICE:
+            continue
+        name_parts = _normalized_catalog_name(item.name).split()
+        if not name_parts:
+            continue
+        head = name_parts[0]
+        if len(head) < 6 or head in {"servico", "atendimento", "produto"}:
+            continue
+        direct_request = re.search(
+            rf"^(?:(?:oi|ola|bom dia|boa tarde|boa noite)\s+)?"
+            rf"(?:quero|gostaria de|preciso de|vou|vamos|pode|podem)\s+"
+            rf"(?:(?:fazer|contratar|agendar|marcar|uma?|a|o|de)\s+){{0,4}}{re.escape(head)}\b",
+            normalized,
+        )
+        if direct_request:
+            matches.append(item)
+    if len(matches) != 1:
+        return None
+    head = _normalized_catalog_name(matches[0].name).split()[0]
+    catalog_names = [_normalized_catalog_name(item.name).split() for item in catalog]
+    if sum(bool(parts) and parts[0] == head for parts in catalog_names) != 1:
+        return None
+    return matches[0]
+
+
+def _prepare_direct_service_order(conversation):
+    """Create a reviewable order from the latest unambiguous service request."""
+    source = Message.objects.filter(
+        company_id=conversation.company_id, conversation=conversation,
+        direction=Message.Direction.INBOUND, message_type="text",
+    ).order_by("-created_at", "-pk").first()
+    cutoff = timezone.now() - timedelta(days=1)
+    if source is None or source.created_at < cutoff or (source.sent_at and source.sent_at < cutoff):
+        return None
+    if Order.objects.filter(conversation=conversation, status=Order.Status.PENDING).exists():
+        return None
+    latest_order = Order.objects.filter(conversation=conversation).order_by("-created_at", "-pk").first()
+    if latest_order and (
+        latest_order.decided_at is None
+        or source.created_at <= latest_order.decided_at
+        or (latest_order.source_message_id is not None and source.pk <= latest_order.source_message_id)
+    ):
+        return None
+    item = _direct_service_order_item(conversation, source)
+    if item is None:
+        return None
+    order, created = Order.objects.get_or_create(
+        company_id=conversation.company_id,
+        conversation=conversation,
+        source_message=source,
+        defaults={
+            "business_unit_id": item.business_unit_id,
+            "items": [{"catalog_item_id": str(item.pk), "name": item.name, "quantity": "", "unit_price": None}],
+            "total": None,
+            "summary": "Solicitação de serviço; confirmar escopo e preço antes da aprovação.",
+        },
+    )
+    if created:
+        transaction.on_commit(lambda order_id=order.pk: notify_pending_order.delay(str(order_id)))
+    return order if created else None
+
+
 @shared_task
 def scan_warm_follow_ups():
     """Schedule only recent warm conversations; the worker checks every rule again."""
@@ -367,6 +451,7 @@ def analyze_conversation(conversation_id):
                     transaction.on_commit(lambda order_id=order.pk: notify_pending_order.delay(str(order_id)))
             else:
                 logger.info("Sugestão de pedido ignorada por falta de solicitação nova e explícita; conversation_id=%s", conversation.pk)
+        _prepare_direct_service_order(conversation)
         if should_notify_hot_lead:
             transaction.on_commit(lambda: notify_hot_lead.delay(conversation.pk))
 
