@@ -1,9 +1,12 @@
 from unittest.mock import patch
 from types import SimpleNamespace
+from datetime import timedelta
 
 import pytest
 import httpx
+from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.sessions.models import Session
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -633,6 +636,41 @@ def test_auth_login_and_session_endpoints(client):
     assert client.get("/api/v1/auth/me/").status_code == 200
     assert client.post("/api/v1/auth/refresh/").status_code == 200
     assert client.post("/api/v1/auth/logout/").status_code == 204
+
+
+def test_session_refresh_preserves_in_flight_requests_and_extends_cookie(client):
+    user = get_user_model().objects.create_user("renew-user", password="test-password")
+    assert client.post(
+        "/api/v1/auth/login/", {"username": user.username, "password": "test-password"},
+        content_type="application/json",
+    ).status_code == 200
+    cookie_name = settings.SESSION_COOKIE_NAME
+    original_key = client.cookies[cookie_name].value
+    concurrent_client = APIClient()
+    concurrent_client.cookies[cookie_name] = original_key
+
+    refreshed = client.post("/api/v1/auth/refresh/")
+    assert refreshed.status_code == 200
+    assert client.cookies[cookie_name].value == original_key
+    assert refreshed.cookies[cookie_name]["max-age"] == settings.SESSION_COOKIE_AGE
+    assert concurrent_client.get("/api/v1/auth/me/").status_code == 200
+
+    assert client.post("/api/v1/auth/logout/").status_code == 204
+    assert concurrent_client.get("/api/v1/auth/me/").status_code in {401, 403}
+
+
+def test_session_refresh_does_not_revive_expired_session(client):
+    user = get_user_model().objects.create_user("expired-renew-user", password="test-password")
+    assert client.post(
+        "/api/v1/auth/login/", {"username": user.username, "password": "test-password"},
+        content_type="application/json",
+    ).status_code == 200
+    cookie_name = settings.SESSION_COOKIE_NAME
+    key = client.cookies[cookie_name].value
+    Session.objects.filter(session_key=key).update(expire_date=timezone.now() - timedelta(seconds=1))
+
+    assert client.post("/api/v1/auth/refresh/").status_code in {401, 403}
+    assert Session.objects.filter(session_key=key, expire_date__gt=timezone.now()).count() == 0
 
 
 def test_order_detail_is_tenant_scoped_and_exposes_contact_for_sale(tenant_data):

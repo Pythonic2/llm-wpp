@@ -179,7 +179,8 @@ class RefreshView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def post(self, request):
-        request.session.cycle_key()
+        # Keep in-flight requests authenticated while extending the rolling expiry.
+        request.session.modified = True
         return Response({"user": SessionUserSerializer(request.user).data})
 
 
