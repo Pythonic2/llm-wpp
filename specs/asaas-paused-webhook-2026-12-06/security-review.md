@@ -1,0 +1,7 @@
+# Revisão de segurança
+
+- **Autenticação:** a comparação em tempo constante do cabeçalho `asaas-access-token` permanece antes do parse. O teste com ID contendo `&` e token inválido recebe 403 sem persistir evento.
+- **Validação:** somente uma parte alfanumérica com `_` ou `-`, seguida opcionalmente por `&` e dígitos, é aceita; comprimento total máximo de 110 caracteres. IDs vazios, longos e outros usos de `&` continuam em 400. O exemplo real do titular foi reproduzido com ID fictício; nenhum payload ou identificador financeiro real foi incluído em testes/documentos.
+- **Idempotência:** `BillingEvent.event_id` é único. A mesma notificação retorna 200 em reentrega e mantém um registro. A reconciliação é disparada novamente se necessário, pois uma falha de enfileiramento anterior pode ocorrer após a persistência.
+- **Autorização financeira:** o payload não concede acesso. A tarefa existente consulta assinatura e pagamento no Asaas e valida vínculo, valor e ambiente antes de alterar estados. A correção não toca essas regras.
+- **Risco residual:** o código anterior também pode devolver 400 para outros formatos inesperados de evento; por isso é necessário observar os logs de entrega após reativar a fila. Não foi possível consultar o código HTTP da tentativa histórica pelo endpoint de logs, disponível apenas na interface web; o teste reproduziu o 400 com a mesma característica do ID informado.

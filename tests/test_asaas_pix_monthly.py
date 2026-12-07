@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from saas.asaas import AsaasClient, AsaasError, _invoice_link, reconcile
 from saas.billing_api import BillingSignupInput
-from saas.models import BillingCheckout, Company
+from saas.models import BillingCheckout, BillingEvent, Company
 
 
 pytestmark = pytest.mark.django_db
@@ -67,6 +67,46 @@ def test_card_still_default_without_tax_id(pix_settings):
                                           "company_name": "Cartão", "full_name": "Titular"})
     assert serializer.is_valid(), serializer.errors
     assert serializer.validated_data["payment_method"] == "credit_card"
+
+
+def test_webhook_accepts_provider_event_id_with_ampersand_and_deduplicates(client, pix_settings, tenant_data):
+    checkout = BillingCheckout.objects.create(
+        user=tenant_data["user"], company=tenant_data["company"],
+        kind=BillingCheckout.Kind.FIRST_COMPANY, amount="29.90",
+        payment_method=BillingCheckout.PaymentMethod.PIX,
+        payment_environment="sandbox", asaas_subscription_id=SUBSCRIPTION_ID,
+    )
+    event = {
+        "id": "evt_example&123456", "event": "PAYMENT_CREATED",
+        "payment": {"subscription": SUBSCRIPTION_ID, "status": "PENDING"},
+    }
+    denied = client.post(
+        reverse("asaas-webhook"), json.dumps(event), content_type="application/json",
+        HTTP_ASAAS_ACCESS_TOKEN="invalid-token",
+    )
+    assert denied.status_code == 403
+    assert BillingEvent.objects.count() == 0
+    with patch("saas.tasks.reconcile_asaas_checkout.delay") as queued:
+        for _ in range(2):
+            response = client.post(
+                reverse("asaas-webhook"), json.dumps(event), content_type="application/json",
+                HTTP_ASAAS_ACCESS_TOKEN=pix_settings.ASAAS_WEBHOOK_AUTH_TOKEN,
+            )
+            assert response.status_code == 200
+    assert BillingEvent.objects.filter(event_id="asaas:evt_example&123456", checkout=checkout).count() == 1
+    assert queued.call_count == 2
+    checkout.refresh_from_db()
+    assert checkout.status == BillingCheckout.Status.PENDING
+
+
+@pytest.mark.parametrize("event_id", ["", "evt_example&bad", "evt_example&123&456", "evt_" + "a" * 110])
+def test_webhook_rejects_malformed_provider_event_ids(client, pix_settings, event_id):
+    response = client.post(
+        reverse("asaas-webhook"), json.dumps({"id": event_id, "event": "PAYMENT_CREATED"}),
+        content_type="application/json", HTTP_ASAAS_ACCESS_TOKEN=pix_settings.ASAAS_WEBHOOK_AUTH_TOKEN,
+    )
+    assert response.status_code == 400
+    assert BillingEvent.objects.count() == 0
 
 
 def test_asaas_invoice_link_with_underscore_is_accepted_without_other_hosts(pix_settings):

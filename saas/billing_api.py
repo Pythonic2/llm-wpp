@@ -684,7 +684,8 @@ def asaas_webhook(request):
             raise ValueError("payload")
         event_id = str(payload.get("id") or "")
         event_type = str(payload.get("event") or "")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,110}", event_id):
+        # Asaas may append a numeric suffix after '&' to its event identifiers.
+        if len(event_id) > 110 or not re.fullmatch(r"[A-Za-z0-9_-]+(?:&[0-9]+)?", event_id):
             raise ValueError("event")
         checkout_data = payload.get("checkout") if isinstance(payload.get("checkout"), dict) else {}
         payment_data = payload.get("payment") if isinstance(payload.get("payment"), dict) else {}
