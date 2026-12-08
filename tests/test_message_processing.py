@@ -145,6 +145,131 @@ def test_order_analysis_deduplicates_by_request_message_after_rejection(
 
 @patch("saas.tasks.notify_pending_order.delay")
 @patch("saas.tasks.analyze_sales_conversation")
+def test_product_purchase_is_consolidated_across_customer_messages(
+    analysis, notify, tenant_data, django_capture_on_commit_callbacks,
+):
+    analysis.return_value = {
+        "temperature": "hot", "score": 90, "summary": "Compra de chopeira",
+        "buying_signals": [], "objections": [], "recommended_action": "Revisar",
+        "order_requested": False, "order_source_message_id": None, "order": {"items": []},
+    }
+    source = inbound(tenant_data, "wamid.chop.request", "Quero comprar uma chopeira")
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+
+    inbound(tenant_data, "wamid.chop.variant", "Kit completo")
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    order = Order.objects.get(conversation=tenant_data["conversation"])
+    assert order.source_message_id == source.pk
+    assert order.items == []
+    assert order.total is None
+    assert "Kit completo" in order.notes
+    notify.assert_called_once()
+
+    inbound(tenant_data, "wamid.chop.payment", "Pix")
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.chop.logo", direction=Message.Direction.INBOUND,
+        message_type="image", source_media_id="media-logo",
+    )
+    inbound(tenant_data, "wamid.chop.colors", "Vermelho e amarelo")
+    analysis.return_value["summary"] = "Carrinho Completo, Pix e cores vermelho e amarelo"
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    order.refresh_from_db()
+    assert "Pix" in order.notes
+    assert "Imagem recebida na conversa" in order.notes
+    assert "Vermelho e amarelo" in order.notes
+    assert "Carrinho Completo, Pix e cores vermelho e amarelo" in order.summary
+    assert Order.objects.filter(conversation=tenant_data["conversation"]).count() == 1
+    notify.assert_called_once()
+
+
+@pytest.mark.parametrize("offer,expected", [
+    ("Você gostaria que eu encaminhasse essa solicitação à equipe comercial?", True),
+    ("Deseja saber mais sobre o produto?", False),
+])
+@patch("saas.tasks.notify_pending_order.delay")
+@patch("saas.tasks.analyze_sales_conversation")
+def test_short_yes_creates_order_only_after_commercial_handoff(
+    analysis, notify, tenant_data, django_capture_on_commit_callbacks, offer, expected,
+):
+    analysis.return_value = {
+        "temperature": "hot", "score": 85, "summary": "Cliente escolheu chopeira",
+        "buying_signals": [], "objections": [], "recommended_action": "Revisar pedido",
+        "order_requested": False, "order_source_message_id": None, "order": {"items": []},
+    }
+    source = inbound(tenant_data, "wamid.handoff.request", "Quero comprar uma chopeira")
+    Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.handoff.offer", direction=Message.Direction.OUTBOUND,
+        message_type="text", text=offer,
+    )
+    inbound(tenant_data, "wamid.handoff.yes", "Sim")
+    with django_capture_on_commit_callbacks(execute=True):
+        analyze_conversation.run(tenant_data["conversation"].pk)
+    orders = Order.objects.filter(conversation=tenant_data["conversation"])
+    assert orders.exists() is expected
+    if expected:
+        order = orders.get()
+        assert order.source_message_id == source.pk
+        assert "Sim" in order.notes
+        notify.assert_called_once()
+    else:
+        notify.assert_not_called()
+
+
+@pytest.mark.parametrize("request_text", [
+    "Quanto custa uma chopeira?", "Quero comprar", "Não quero comprar uma chopeira",
+])
+@patch("saas.tasks.analyze_sales_conversation")
+def test_product_fallback_rejects_quotes_and_generic_requests(analysis, tenant_data, request_text):
+    analysis.return_value = {
+        "temperature": "warm", "score": 40, "summary": "Consulta",
+        "buying_signals": [], "objections": [], "recommended_action": "Responder",
+        "order_requested": False, "order_source_message_id": None, "order": {"items": []},
+    }
+    inbound(tenant_data, "wamid.quote.product", request_text)
+    inbound(tenant_data, "wamid.quote.followup", "Kit completo")
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+
+
+@patch("saas.tasks.analyze_sales_conversation")
+def test_product_fallback_respects_customer_withdrawal(analysis, tenant_data):
+    analysis.return_value = {
+        "temperature": "warm", "score": 40, "summary": "Cliente desistiu",
+        "buying_signals": [], "objections": [], "recommended_action": "Encerrar",
+        "order_requested": False, "order_source_message_id": None, "order": {"items": []},
+    }
+    inbound(tenant_data, "wamid.withdraw.request", "Quero comprar uma chopeira")
+    inbound(tenant_data, "wamid.withdraw.variant", "Kit completo")
+    inbound(tenant_data, "wamid.withdraw.cancel", "Não quero comprar agora")
+    analyze_conversation.run(tenant_data["conversation"].pk)
+    assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
+
+
+@patch("saas.tasks.extract_hot_lead_details")
+@patch("saas.tasks.send_whatsapp_text", return_value="wamid.alert")
+def test_delivered_hot_lead_alert_is_not_repeated_for_new_details(send, details, tenant_data):
+    company = tenant_data["company"]
+    company.hot_lead_notifications_enabled = True
+    company.hot_lead_notification_phone = "5511999990000"
+    company.save(update_fields=["hot_lead_notifications_enabled", "hot_lead_notification_phone"])
+    conversation = tenant_data["conversation"]
+    conversation.lead_temperature = Conversation.LeadTemperature.HOT
+    conversation.save(update_fields=["lead_temperature"])
+    details.side_effect = [{"resumo": "Primeiro detalhe"}, {"resumo": "Novo detalhe"}]
+    notify_hot_lead.run(conversation.pk)
+    notify_hot_lead.run(conversation.pk)
+    send.assert_called_once()
+    details.assert_called_once()
+
+
+@patch("saas.tasks.notify_pending_order.delay")
+@patch("saas.tasks.analyze_sales_conversation")
 def test_order_analysis_stops_while_approval_is_pending_and_requires_new_request(
     analysis, notify, tenant_data, django_capture_on_commit_callbacks,
 ):
@@ -458,7 +583,7 @@ def test_hot_lead_notification_is_queued_until_delivery_is_confirmed(
         analyze_conversation.run(tenant_data["conversation"].pk)
     tenant_data["conversation"].refresh_from_db()
     assert tenant_data["conversation"].hot_lead_notified_at is None
-    assert notify.call_count == 2
+    assert notify.call_count == 1
 
 
 @patch("saas.tasks.extract_hot_lead_details", return_value=None)

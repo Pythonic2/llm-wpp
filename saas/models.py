@@ -397,6 +397,16 @@ class Message(models.Model):
         if self.conversation_id and self.conversation.company_id != self.company_id: raise ValidationError("Conversa pertence a outra empresa.")
 
 
+class ConversationReadState(models.Model):
+    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name="read_states")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="conversation_read_states")
+    last_read_message_id = models.PositiveBigIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=("conversation", "user"), name="unique_conversation_user_read_state")]
+
+
 class FollowUpAttempt(models.Model):
     class Status(models.TextChoices):
         SENDING = "sending", "Enviando"

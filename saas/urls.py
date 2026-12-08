@@ -12,10 +12,12 @@ from .api import (
     ConversationDetailView,
     ConversationListView,
     ConversationMessagesView,
+    ConversationReadView,
     MessageAttemptView,
     ConversationTemplatesView,
     CsrfCookieView,
     DashboardView,
+    NotificationSummaryView,
     FollowUpListView,
     KnowledgeBaseDetailView,
     KnowledgeBaseListView,
@@ -119,6 +121,7 @@ urlpatterns = [
         DashboardView.as_view(),
         name="api-company-dashboard",
     ),
+    path("v1/companies/<uuid:company_id>/notifications/", NotificationSummaryView.as_view(), name="api-company-notifications"),
     path(
         "v1/companies/<uuid:company_id>/follow-ups/",
         FollowUpListView.as_view(),
@@ -171,6 +174,7 @@ urlpatterns = [
         ConversationMessagesView.as_view(),
         name="api-conversation-messages",
     ),
+    path("v1/companies/<uuid:company_id>/conversations/<int:conversation_id>/read/", ConversationReadView.as_view(), name="api-conversation-read"),
     path(
         "v1/companies/<uuid:company_id>/conversations/<int:conversation_id>/messages/attempt/",
         MessageAttemptView.as_view(),

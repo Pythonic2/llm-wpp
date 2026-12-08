@@ -12,7 +12,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, F, OuterRef, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce
 from django.http import FileResponse
 from django.utils import timezone
@@ -50,6 +50,7 @@ from .models import (
     CatalogItem,
     Contact,
     Conversation,
+    ConversationReadState,
     FollowUpAttempt,
     KnowledgeBase,
     KnowledgeDocument,
@@ -416,6 +417,39 @@ class MembershipDetailView(APIView):
             raise PermissionDenied("O papel de owner não pode ser removido por esta operação.")
         membership.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+def _unread_human_messages(company, user):
+    cursor = ConversationReadState.objects.filter(
+        conversation_id=OuterRef("conversation_id"), user=user,
+    ).values("last_read_message_id")[:1]
+    return Message.objects.filter(
+        company=company, direction=Message.Direction.INBOUND,
+        conversation__ai_paused=True,
+    ).exclude(conversation__status=Conversation.Status.CLOSED).filter(
+        Q(conversation__ai_paused_at__isnull=True)
+        | Q(created_at__gte=F("conversation__ai_paused_at"))
+    ).annotate(read_cursor=Coalesce(Subquery(cursor), Value(0))).filter(pk__gt=F("read_cursor"))
+
+
+class NotificationSummaryView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request, company_id):
+        company, _ = _company_for_request(request, company_id)
+        pending = Order.objects.filter(company=company, status=Order.Status.PENDING)
+        latest = pending.select_related("conversation__contact").order_by("-created_at", "-pk").first()
+        unread = _unread_human_messages(company, request.user)
+        return Response({
+            "pending_orders": pending.count(),
+            "latest_pending_order": {
+                "id": str(latest.pk),
+                "customer_name": latest.conversation.contact.name or latest.conversation.contact.phone or "Cliente",
+                "created_at": latest.created_at,
+            } if latest else None,
+            "unread_messages": unread.count(),
+            "unread_conversations": unread.values("conversation_id").distinct().count(),
+        })
 
 
 class DashboardView(APIView):
@@ -1048,6 +1082,20 @@ class ConversationListView(CompanyModelListCreateView):
     )
     search_fields = ("contact__name", "contact__phone", "contact__wa_id")
 
+    def get(self, request, company_id):
+        company, _ = _company_for_request(request, company_id)
+        paginator = StandardPagination()
+        page = paginator.paginate_queryset(self.get_queryset(request, company), request, view=self)
+        ids = [item.pk for item in page]
+        counts = {
+            row["conversation_id"]: row["total"]
+            for row in _unread_human_messages(company, request.user).filter(conversation_id__in=ids)
+            .values("conversation_id").annotate(total=Count("pk"))
+        }
+        return paginator.get_paginated_response(
+            self.serializer_class(page, many=True, context={"unread_counts": counts}).data
+        )
+
     def get_queryset(self, request, company):
         queryset = super().get_queryset(request, company)
         if request.query_params.get("status") == "":
@@ -1084,6 +1132,7 @@ class ConversationMessagesView(APIView):
             company=company,
             pk=conversation_id,
         )
+
 
     def get(self, request, company_id, conversation_id):
         conversation = self.get_conversation(request, company_id, conversation_id)
@@ -1222,6 +1271,36 @@ class MessageAttemptView(APIView):
             idempotency_key=key, direction=Message.Direction.OUTBOUND,
         )
         return Response(MessageSerializer(message).data)
+
+
+class ConversationReadView(APIView):
+    permission_classes = (IsAuthenticated,)
+    parser_classes = (JSONParser,)
+
+    def post(self, request, company_id, conversation_id):
+        company, _ = _company_for_request(request, company_id)
+        message_id = request.data.get("message_id")
+        if type(message_id) is not int or message_id <= 0:
+            raise ValidationError({"message_id": "Informe uma mensagem recebida válida."})
+        with transaction.atomic():
+            conversation = generics.get_object_or_404(
+                Conversation.objects.select_for_update(), company=company, pk=conversation_id,
+            )
+            if not conversation.ai_paused or conversation.status == Conversation.Status.CLOSED:
+                raise ValidationError({"detail": "A conversa não está em atendimento humano ativo."})
+            message = generics.get_object_or_404(
+                Message, company=company, conversation=conversation,
+                direction=Message.Direction.INBOUND, pk=message_id,
+            )
+            if conversation.ai_paused_at and message.created_at < conversation.ai_paused_at:
+                raise ValidationError({"message_id": "Mensagem anterior ao atendimento humano."})
+            state, _ = ConversationReadState.objects.get_or_create(
+                conversation=conversation, user=request.user,
+            )
+            if message.pk > state.last_read_message_id:
+                state.last_read_message_id = message.pk
+                state.save(update_fields=("last_read_message_id", "updated_at"))
+        return Response({"last_read_message_id": state.last_read_message_id})
 
 
 class ConversationTemplatesView(APIView):

@@ -190,6 +190,140 @@ def _prepare_direct_service_order(conversation):
     return order if created else None
 
 
+def _purchase_subject(text):
+    """Identify a stated product without treating a quote as an order."""
+    normalized = _normalized_catalog_name(text or "")
+    if not is_explicit_order_request(text) or re.search(r"\b(?:nao|nunca|jamais)\b", normalized):
+        return ""
+    match = re.match(
+        r"^(?:(?:oi|ola|bom dia|boa tarde|boa noite)\s+)?"
+        r"(?:quero|gostaria de|vou|vamos|preciso|pode|podem)\s+"
+        r"(?:mesmo\s+)?(?:comprar|pedir|encomendar|reservar)\s+"
+        r"(?:(?:mais|outro|outra)\s+)*"
+        r"(?:(?:um|uma|uns|umas|o|a|os|as)\s+)?([a-z0-9]+)",
+        normalized,
+    )
+    subject = match.group(1) if match else ""
+    return subject if len(subject) >= 4 and subject not in {"saber", "preco", "valor", "pedido"} else ""
+
+
+def _customer_order_notes(conversation, source):
+    def line(message):
+        if message.text.strip():
+            return f"• {message.text.strip()[:350]}"
+        label = "Imagem recebida" if message.message_type == "image" else "Arquivo recebido"
+        return f"• {label} na conversa (mensagem {message.pk})"
+
+    messages = Message.objects.filter(
+        company_id=conversation.company_id, conversation=conversation,
+        direction=Message.Direction.INBOUND, message_type__in=["text", "image", "document"],
+        created_at__gte=source.created_at,
+    ).exclude(pk=source.pk).order_by("-created_at", "-pk")[:29]
+    heading = "Informações do cliente:\n"
+    first = line(source)
+    remaining = 2000 - len(heading) - len(first)
+    later = []
+    for message in messages:
+        entry = line(message)
+        if len(entry) + 1 > remaining:
+            break
+        later.append(entry)
+        remaining -= len(entry) + 1
+    return heading + first + ("\n" + "\n".join(reversed(later)) if later else "")
+
+
+def _accepted_commercial_handoff(conversation, source, later):
+    """A short yes counts only when it answers an explicit offer to forward the request."""
+    for message in later:
+        if _normalized_catalog_name(message.text) not in {"sim", "pode encaminhar", "pode sim"}:
+            continue
+        previous = Message.objects.filter(
+            company_id=conversation.company_id, conversation=conversation,
+            pk__gt=source.pk, pk__lt=message.pk,
+        ).order_by("-pk").first()
+        if previous is None or previous.direction != Message.Direction.OUTBOUND:
+            continue
+        offer = _normalized_catalog_name(previous.text)
+        if re.search(r"\bencaminh\w*\b", offer) and re.search(r"\b(?:solicitacao|pedido|equipe|comercial)\b", offer):
+            return True
+    return False
+
+
+def _prepare_product_order(conversation):
+    """Record a multi-message purchase for human review, without guessing its catalog item."""
+    if Order.objects.filter(conversation=conversation, status=Order.Status.PENDING).exists():
+        return None
+    latest_order = Order.objects.filter(conversation=conversation).order_by("-created_at", "-pk").first()
+    cutoff = timezone.now() - timedelta(days=1)
+    inbound = list(Message.objects.filter(
+        company_id=conversation.company_id, conversation=conversation,
+        direction=Message.Direction.INBOUND, message_type="text", created_at__gte=cutoff,
+    ).exclude(text="").order_by("-created_at", "-pk")[:50])
+    for source in inbound:
+        if source.sent_at and source.sent_at < cutoff:
+            continue
+        subject = _purchase_subject(source.text)
+        if not subject:
+            continue
+        if latest_order and (
+            latest_order.decided_at is None or source.created_at <= latest_order.decided_at
+            or (latest_order.source_message_id is not None and source.pk <= latest_order.source_message_id)
+        ):
+            return None
+        later = [
+            message for message in inbound
+            if message.pk > source.pk and (not message.sent_at or message.sent_at >= cutoff)
+        ]
+        if any(re.search(r"\b(?:nao quero|desisti|cancela|cancelar)\b", _normalized_catalog_name(message.text)) for message in later):
+            return None
+        has_detail = any(
+            len(re.findall(r"[a-z]{3,}", _normalized_catalog_name(message.text))) >= 2
+            for message in later
+        )
+        if not has_detail and not _accepted_commercial_handoff(conversation, source, later):
+            return None
+        unit_filter = {"pk": conversation.business_unit_id} if conversation.business_unit_id else {"is_default": True}
+        unit = BusinessUnit.objects.select_for_update().filter(
+            company_id=conversation.company_id, is_active=True, **unit_filter,
+        ).first()
+        if unit is None:
+            return None
+        order, created = Order.objects.get_or_create(
+            company_id=conversation.company_id, conversation=conversation, source_message=source,
+            defaults={
+                "business_unit_id": unit.pk, "items": [], "total": None,
+                "summary": f"Solicitação de compra de {subject}; selecionar item e confirmar condições.",
+                "notes": _customer_order_notes(conversation, source),
+            },
+        )
+        if created:
+            transaction.on_commit(lambda order_id=order.pk: notify_pending_order.delay(str(order_id)))
+        return order if created else None
+    return None
+
+
+def _refresh_pending_order_notes(conversation, analysis):
+    order = Order.objects.filter(
+        company_id=conversation.company_id, conversation=conversation,
+        status=Order.Status.PENDING, source_message__isnull=False,
+    ).select_related("source_message").first()
+    if order and (not order.notes or order.notes.startswith("Informações do cliente:\n")):
+        changes = []
+        notes = _customer_order_notes(conversation, order.source_message)
+        if notes != order.notes:
+            order.notes = notes
+            changes.append("notes")
+        prefix = "Solicitação de compra de "
+        if order.summary.startswith(prefix) and analysis.get("summary"):
+            heading = order.summary.split("\n", 1)[0]
+            summary = f"{heading}\nResumo atualizado: {analysis['summary'][:1500]}"
+            if summary != order.summary:
+                order.summary = summary
+                changes.append("summary")
+        if changes:
+            order.save(update_fields=[*changes, "updated_at"])
+
+
 @shared_task
 def scan_warm_follow_ups():
     """Schedule only recent warm conversations; the worker checks every rule again."""
@@ -365,6 +499,7 @@ def analyze_conversation(conversation_id):
     analysis = analyze_sales_conversation(conversation_id)
     with transaction.atomic():
         conversation = Conversation.objects.select_for_update().select_related("company").get(pk=conversation_id)
+        previous_temperature = conversation.lead_temperature
         conversation.lead_temperature = analysis["temperature"]
         conversation.purchase_intent_score = analysis["score"]
         conversation.analysis_summary = analysis["summary"]
@@ -378,7 +513,9 @@ def analyze_conversation(conversation_id):
             conversation.hot_lead_notification_message_id = ""
             conversation.hot_lead_notification_fingerprint = ""
         elif (
-            conversation.company.hot_lead_notifications_enabled
+            previous_temperature != Conversation.LeadTemperature.HOT
+            and not conversation.hot_lead_notification_message_id
+            and conversation.company.hot_lead_notifications_enabled
             and conversation.company.hot_lead_notification_phone
         ):
             should_notify_hot_lead = True
@@ -437,7 +574,7 @@ def analyze_conversation(conversation_id):
                         "items": canonical_items,
                         "total": None,
                         "requested_for": order_data.get("requested_for", ""),
-                        "notes": order_data.get("notes", ""),
+                        "notes": _customer_order_notes(conversation, source),
                         "summary": order_data.get("summary", "") or analysis["summary"],
                     },
                 )
@@ -446,6 +583,8 @@ def analyze_conversation(conversation_id):
             else:
                 logger.info("Sugestão de pedido ignorada por falta de solicitação nova e explícita; conversation_id=%s", conversation.pk)
         _prepare_direct_service_order(conversation)
+        _prepare_product_order(conversation)
+        _refresh_pending_order_notes(conversation, analysis)
         if should_notify_hot_lead:
             transaction.on_commit(lambda: notify_hot_lead.delay(conversation.pk))
 
@@ -561,6 +700,7 @@ def notify_hot_lead(conversation_id):
         conversation.lead_temperature != Conversation.LeadTemperature.HOT
         or not company.hot_lead_notifications_enabled
         or not company.hot_lead_notification_phone
+        or conversation.hot_lead_notification_message_id
     ):
         return
     try:
@@ -578,15 +718,6 @@ def notify_hot_lead(conversation_id):
     fingerprint = hashlib.sha256(
         json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True).encode()
     ).hexdigest()
-    configured_digits = "".join(
-        character for character in company.hot_lead_notification_phone if character.isdigit()
-    )
-    if (
-        conversation.hot_lead_notification_message_id
-        and conversation.hot_lead_notification_fingerprint == fingerprint
-        and normalized_phone == configured_digits
-    ):
-        return
     external_id = ""
     for chunk in _split_whatsapp_notification(_hot_lead_notification_text(conversation, details)):
         external_id = send_whatsapp_text(

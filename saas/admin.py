@@ -13,7 +13,7 @@ from .models import (
     AIUsageEvent,
     BillingCheckout, BillingCustomer, BillingEvent, BusinessUnit, BusinessUnitEvent,
     BusinessUnitReview, CatalogCategory, CatalogItem,
-    CoexistenceWebhookBatch, Company, Contact, Conversation, EmbeddedSignupAttempt,
+    CoexistenceWebhookBatch, Company, Contact, Conversation, ConversationReadState, EmbeddedSignupAttempt,
     FollowUpAttempt, KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentShare, MediaAsset,
     MediaCategory, Membership, Message, Order, OrderStatusEvent, PaymentMethod, PlanPriceRevision, PlanVersion,
     Sale, SaleEvent, SaleExpense, SaleLine, SalePayment, StaffPasswordState,
@@ -267,6 +267,13 @@ class BillingAuditAdmin(admin.ModelAdmin):
         if skipped:
             self.message_user(request, f"{skipped} registro(s) com cobrança Asaas aberta não foram excluídos.", messages.WARNING)
         super().delete_queryset(request, queryset.filter(pk__in=allowed))
+
+
+@admin.register(ConversationReadState)
+class ConversationReadStateAdmin(BillingAuditAdmin):
+    list_display = ("conversation", "user", "last_read_message_id", "updated_at")
+    list_select_related = ("conversation", "user")
+    readonly_fields = ("updated_at",)
 
 @admin.register(BillingCheckout)
 class BillingCheckoutAdmin(BillingAuditAdmin):

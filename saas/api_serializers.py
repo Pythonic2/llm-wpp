@@ -232,6 +232,7 @@ class OrderSerializer(serializers.ModelSerializer):
 
 
 class ConversationSerializer(serializers.ModelSerializer):
+    unread_count = serializers.SerializerMethodField()
     business_unit_id = serializers.UUIDField(read_only=True)
     contact = ContactSerializer(read_only=True)
     assigned_to = UserSerializer(read_only=True)
@@ -265,6 +266,7 @@ class ConversationSerializer(serializers.ModelSerializer):
             "assigned_to",
             "assigned_to_id",
             "last_message_at",
+            "unread_count",
             "created_at",
         )
         read_only_fields = (
@@ -273,6 +275,9 @@ class ConversationSerializer(serializers.ModelSerializer):
             "opportunity_status", "next_follow_up_at", "follow_up_completed_at", "ai_paused_at",
             "last_message_at", "created_at",
         )
+
+    def get_unread_count(self, obj):
+        return self.context.get("unread_counts", {}).get(obj.pk, 0)
 
 
 class MessageSerializer(serializers.ModelSerializer):
