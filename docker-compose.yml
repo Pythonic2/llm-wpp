@@ -14,7 +14,9 @@ services:
     image: "ghcr.io/pythonic2/llm-wpp@sha256:89c75313f5fc89dd781e70a4219d2dfad8e9a28d0927b092f6410137460c1236"
     pull_policy: always
     restart: unless-stopped
-    environment:
+    env_file:
+      - /home/pi/gesttech-secrets/merchant-payments.env
+    environment: &backend_environment
       DB_NAME: ${DB_NAME:?Defina DB_NAME no Portainer}
       DB_USER: ${DB_USER:?Defina DB_USER no Portainer}
       DB_PASSWORD: ${DB_PASSWORD:?Defina DB_PASSWORD no Portainer}
@@ -99,6 +101,8 @@ services:
     pull_policy: always
     command: .venv/bin/celery -A gesttech worker -l info --concurrency=${CELERY_CONCURRENCY:-2}
     restart: unless-stopped
+    env_file:
+      - /home/pi/gesttech-secrets/merchant-payments.env
     environment:
       DB_NAME: ${DB_NAME:?Defina DB_NAME no Portainer}
       DB_USER: ${DB_USER:?Defina DB_USER no Portainer}
@@ -176,6 +180,27 @@ services:
     command: .venv/bin/celery -A gesttech beat -l info
     volumes:
       - media_data:/app/media
+      - type: bind
+        source: /home/pi/gesttech-secrets/whatsapp.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - pi_default
+  events:
+    image: "ghcr.io/pythonic2/llm-wpp@sha256:89c75313f5fc89dd781e70a4219d2dfad8e9a28d0927b092f6410137460c1236"
+    pull_policy: always
+    container_name: saas-events
+    restart: unless-stopped
+    command: .venv/bin/uvicorn gesttech.asgi:application --host 0.0.0.0 --port 8124
+    env_file:
+      - /home/pi/gesttech-secrets/merchant-payments.env
+    environment: *backend_environment
+    volumes:
       - type: bind
         source: /home/pi/gesttech-secrets/whatsapp.env
         target: /app/.env

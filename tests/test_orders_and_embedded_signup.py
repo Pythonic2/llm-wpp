@@ -8,7 +8,27 @@ from django.utils import timezone
 import httpx
 
 from saas.meta import access_token_for_number, encrypt_access_token
-from saas.models import BusinessUnit, CatalogItem, Membership, Message, Order, OrderStatusEvent
+from saas.models import BusinessUnit, CatalogItem, Membership, Message, Order, OrderStatusEvent, MerchantCheckout, MerchantPaymentConnection
+from saas.order_review import prepare_lines
+
+
+def reviewed_order(tenant_data):
+    company = tenant_data["company"]
+    unit = company.business_units.get(is_default=True)
+    item = CatalogItem.objects.create(company=company, business_unit=unit, name="Serviço", kind="service", sale_price="100.00")
+    order = Order.objects.create(company=company, business_unit=unit, conversation=tenant_data["conversation"])
+    order.items, order.subtotal = prepare_lines(order, [{"catalog_item_id": str(item.pk), "quantity": "1", "unit_price": "100.00", "reviewed": True}])
+    order.total = order.subtotal
+    order.payment_provider = "asaas"
+    order.payment_method = "pix"
+    order.save(update_fields=["items", "subtotal", "total", "payment_provider", "payment_method"])
+    return order
+
+
+def ready_checkout(order):
+    connection = MerchantPaymentConnection.objects.create(company=order.company, provider="asaas", state="connected")
+    return MerchantCheckout.objects.create(order=order, connection=connection, state="ready", provider_reference="link-test",
+                                           provider_url="https://sandbox.asaas.com/c/test", amount=order.total)
 
 
 def test_number_token_is_encrypted_and_can_be_opened(settings):
@@ -56,7 +76,8 @@ def test_pending_order_requires_human_catalog_selection_before_approval(client, 
     response = client.patch(detail, {"catalog_item_id": str(item.pk)}, content_type="application/json")
     assert response.status_code == 200
     order.refresh_from_db()
-    assert order.items == [{"catalog_item_id": str(item.pk), "name": item.name, "quantity": "", "unit_price": None}]
+    assert order.items[0]["catalog_item_id"] == str(item.pk)
+    assert order.items[0]["reviewed"] is False
     assert order.total is None
     assert order.status == Order.Status.PENDING
 
@@ -102,10 +123,7 @@ def test_human_approval_is_audited_and_not_repeatable(send, client, tenant_data)
         external_id="wamid.order-inbound", direction=Message.Direction.INBOUND,
         text="Quero comprar", sent_at=timezone.now(),
     )
-    order = Order.objects.create(
-        company=tenant_data["company"], conversation=tenant_data["conversation"],
-        items=[{"name": "Doces", "quantity": "100"}],
-    )
+    order = reviewed_order(tenant_data)
     client.force_login(tenant_data["user"])
     url = reverse("api-order-decision", args=[tenant_data["company"].pk, order.pk, "approve"])
     response = client.post(url)
@@ -114,11 +132,10 @@ def test_human_approval_is_audited_and_not_repeatable(send, client, tenant_data)
     assert order.status == Order.Status.APPROVED
     assert order.approved_by == tenant_data["user"]
     assert OrderStatusEvent.objects.filter(order=order, new_status=Order.Status.APPROVED).exists()
-    assert Message.objects.filter(conversation=order.conversation, external_id="wamid.confirmed").exists()
-    assert order.customer_notice_status == Order.CustomerNoticeStatus.SENT
+    assert not Message.objects.filter(conversation=order.conversation, external_id="wamid.confirmed").exists()
+    assert order.customer_notice_status == Order.CustomerNoticeStatus.NOT_SENT
     assert client.post(url).status_code == 400
-    send.assert_called_once()
-    assert send.call_args.args[2] == f"Seu pedido {order.pk} foi aprovado e está confirmado pela nossa equipe."
+    send.assert_not_called()
 
 
 @pytest.mark.django_db
@@ -151,43 +168,52 @@ def test_rejection_notice_uses_customer_language_without_internal_id(send, clien
 
 
 @pytest.mark.django_db
-@patch("saas.api.send_whatsapp_text")
-def test_order_approval_outside_window_keeps_decision_and_blocks_notice(send, client, tenant_data):
-    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"], items=[{"name": "Serviço"}])
+@patch("saas.merchant_checkout.send_whatsapp_text")
+def test_order_approval_outside_window_keeps_decision_and_blocks_notice(send, client, tenant_data, settings):
+    settings.GESTTECH_PUBLIC_URL = "https://example.test"
+    order = reviewed_order(tenant_data)
     client.force_login(tenant_data["user"])
     url = reverse("api-order-decision", args=[tenant_data["company"].pk, order.pk, "approve"])
     response = client.post(url)
     order.refresh_from_db()
     assert response.status_code == 200
     assert order.status == Order.Status.APPROVED
+    assert order.customer_notice_status == Order.CustomerNoticeStatus.NOT_SENT
+    ready_checkout(order)
+    sent = client.post(reverse("merchant-order-checkout", args=[order.company_id, order.pk, "send"]))
+    assert sent.status_code == 200
+    order.refresh_from_db()
     assert order.customer_notice_status == Order.CustomerNoticeStatus.BLOCKED
-    assert not Message.objects.filter(idempotency_key=f"order-decision:{order.pk}").exists()
+    assert not Message.objects.filter(idempotency_key=f"merchant-order:{order.pk}").exists()
     send.assert_not_called()
 
 
 @pytest.mark.django_db
-@patch("saas.api.send_whatsapp_text")
-def test_order_notice_definitive_failure_can_be_retried_without_new_message(send, client, tenant_data):
+@patch("saas.merchant_checkout.send_whatsapp_text")
+def test_order_notice_definitive_failure_can_be_retried_without_new_message(send, client, tenant_data, settings):
+    settings.GESTTECH_PUBLIC_URL = "https://example.test"
     Message.objects.create(
         company=tenant_data["company"], conversation=tenant_data["conversation"],
         external_id="wamid.order-retry-inbound", direction=Message.Direction.INBOUND,
         sent_at=timezone.now(),
     )
-    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"], items=[{"name": "Serviço"}])
+    order = reviewed_order(tenant_data)
     send.side_effect = [httpx.HTTPStatusError(
         "Meta rejected", request=httpx.Request("POST", "https://graph.facebook.com"),
         response=httpx.Response(400),
     ), "wamid.order-retry"]
     client.force_login(tenant_data["user"])
     base = [tenant_data["company"].pk, order.pk]
-    first = client.post(reverse("api-order-decision", args=[*base, "approve"]))
+    assert client.post(reverse("api-order-decision", args=[*base, "approve"])).status_code == 200
+    ready_checkout(order)
+    first = client.post(reverse("merchant-order-checkout", args=[*base, "send"]))
     assert first.status_code == 200
-    assert first.json()["customer_notice_status"] == Order.CustomerNoticeStatus.FAILED
-    retry = client.post(reverse("api-order-decision", args=[*base, "notify"]))
+    assert first.json()["notice_status"] == Order.CustomerNoticeStatus.FAILED
+    retry = client.post(reverse("merchant-order-checkout", args=[*base, "send"]))
     assert retry.status_code == 200
-    assert retry.json()["customer_notice_status"] == Order.CustomerNoticeStatus.SENT
-    assert Message.objects.filter(idempotency_key=f"order-decision:{order.pk}").count() == 1
-    assert Message.objects.get(idempotency_key=f"order-decision:{order.pk}").text == send.call_args.args[2]
+    assert retry.json()["notice_status"] == Order.CustomerNoticeStatus.SENT
+    assert Message.objects.filter(idempotency_key=f"merchant-order:{order.pk}").count() == 1
+    assert Message.objects.get(idempotency_key=f"merchant-order:{order.pk}").text == send.call_args.args[2]
 
 
 @pytest.mark.django_db
@@ -221,21 +247,24 @@ def test_rejected_notice_retry_updates_legacy_text_without_duplicate(send, clien
 
 
 @pytest.mark.django_db
-@patch("saas.api.send_whatsapp_text", side_effect=httpx.TimeoutException("timeout"))
-def test_order_notice_timeout_is_unknown_and_never_retried_blindly(send, client, tenant_data):
+@patch("saas.merchant_checkout.send_whatsapp_text", side_effect=httpx.TimeoutException("timeout"))
+def test_order_notice_timeout_is_unknown_and_never_retried_blindly(send, client, tenant_data, settings):
+    settings.GESTTECH_PUBLIC_URL = "https://example.test"
     Message.objects.create(
         company=tenant_data["company"], conversation=tenant_data["conversation"],
         external_id="wamid.order-timeout-inbound", direction=Message.Direction.INBOUND,
         sent_at=timezone.now(),
     )
-    order = Order.objects.create(company=tenant_data["company"], conversation=tenant_data["conversation"], items=[{"name": "Serviço"}])
+    order = reviewed_order(tenant_data)
     client.force_login(tenant_data["user"])
     base = [tenant_data["company"].pk, order.pk]
-    first = client.post(reverse("api-order-decision", args=[*base, "approve"]))
+    assert client.post(reverse("api-order-decision", args=[*base, "approve"])).status_code == 200
+    ready_checkout(order)
+    first = client.post(reverse("merchant-order-checkout", args=[*base, "send"]))
     assert first.status_code == 200
-    assert first.json()["customer_notice_status"] == Order.CustomerNoticeStatus.UNKNOWN
-    retry = client.post(reverse("api-order-decision", args=[*base, "notify"]))
-    assert retry.status_code == 409
+    assert first.json()["notice_status"] == Order.CustomerNoticeStatus.UNKNOWN
+    retry = client.post(reverse("merchant-order-checkout", args=[*base, "send"]))
+    assert retry.status_code == 400
     send.assert_called_once()
 
 

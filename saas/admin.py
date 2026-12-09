@@ -15,7 +15,8 @@ from .models import (
     BusinessUnitReview, CatalogCategory, CatalogItem,
     CoexistenceWebhookBatch, Company, Contact, Conversation, ConversationReadState, EmbeddedSignupAttempt,
     FollowUpAttempt, KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeDocumentShare, MediaAsset,
-    MediaCategory, Membership, Message, Order, OrderStatusEvent, PaymentMethod, PlanPriceRevision, PlanVersion,
+    MediaCategory, Membership, MerchantCheckout, MerchantPaymentConnection, MerchantWebhookEvent,
+    Message, Order, OrderStatusEvent, PaymentMethod, PlanPriceRevision, PlanVersion,
     Sale, SaleEvent, SaleExpense, SaleLine, SalePayment, StaffPasswordState,
     WhatsAppBusinessAccount, WhatsAppNumber,
 )
@@ -55,6 +56,27 @@ class SuperuserMutationAdmin(TenantAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return request.user.is_superuser and super().has_delete_permission(request, obj)
+
+
+@admin.register(MerchantPaymentConnection)
+class MerchantPaymentConnectionAdmin(SuperuserMutationAdmin):
+    list_display = ("company", "provider", "environment", "state", "is_default", "validated_at")
+    search_fields = ("company__name", "account_id")
+    exclude = ("credentials_encrypted", "webhook_token_encrypted")
+
+
+@admin.register(MerchantCheckout)
+class MerchantCheckoutAdmin(SuperuserMutationAdmin):
+    company_field = "connection__company"
+    list_display = ("order", "connection", "state", "amount", "created_at")
+    search_fields = ("order__conversation__contact__name", "provider_reference")
+
+
+@admin.register(MerchantWebhookEvent)
+class MerchantWebhookEventAdmin(SuperuserMutationAdmin):
+    company_field = "connection__company"
+    list_display = ("connection", "event_id", "checkout", "created_at")
+    search_fields = ("event_id",)
 
 
 @admin.register(AIUsageEvent)

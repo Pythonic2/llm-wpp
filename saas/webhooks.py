@@ -10,6 +10,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 
 from .coexistence import process_account_update, process_app_contacts, process_app_echoes
+from .events import queue_change
 from .follow_up import is_opt_out_message
 from .message_time import whatsapp_timestamp
 from .models import CoexistenceWebhookBatch, Contact, Conversation, FollowUpAttempt, Message, Order, WhatsAppNumber
@@ -85,6 +86,10 @@ def whatsapp_webhook(request):
                             status=message_status,
                             raw_payload={**message.raw_payload, "delivery_status": status_item},
                         )
+                        queue_change(
+                            company_id=number.company_id, kind="message",
+                            conversation_id=message.conversation_id, direction=message.direction,
+                        )
                         if (message.idempotency_key.startswith("order-decision:")
                                 and message_status == Message.Status.FAILED):
                             try:
@@ -96,6 +101,7 @@ def whatsapp_webhook(request):
                                     customer_notice_status=Order.CustomerNoticeStatus.FAILED,
                                     customer_notice_error="A Meta informou falha na entrega. Verifique a conversa antes de tentar novamente.",
                                 )
+                                queue_change(company_id=number.company_id, kind="order")
             profiles = {
                 str(item.get("wa_id") or (f"bsuid:{item['user_id']}" if item.get("user_id") else "")):
                 item.get("profile", {}).get("name", "")

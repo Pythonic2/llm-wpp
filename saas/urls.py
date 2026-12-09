@@ -1,4 +1,5 @@
 from django.urls import path
+from .events import CompanyEventStreamView
 from .api import (
     CompanyDetailView,
     AIPreviewView,
@@ -61,8 +62,22 @@ from .commercial_api import (
     SalePaymentListView, FinanceDashboardView, SaleReportCSVView,
 )
 from .unit_api import UnitListView, UnitDetailView, NumberUnitView, DocumentShareView
+from .merchant_api import (MerchantConnectionView, MerchantBrandingView, MercadoOAuthStartView, MercadoOAuthCallbackView,
+                           MerchantOrderActionView, PublicMerchantCheckoutView, PublicMerchantItemImageView,
+                           PublicMerchantLogoView,
+                           merchant_asaas_webhook, merchant_mercado_webhook)
 
 urlpatterns = [
+    path("v1/public/orders/<uuid:token>/", PublicMerchantCheckoutView.as_view(), name="merchant-public-checkout"),
+    path("v1/public/orders/<uuid:token>/items/<uuid:item_id>/image/", PublicMerchantItemImageView.as_view(), name="merchant-public-item-image"),
+    path("v1/public/orders/<uuid:token>/logo/", PublicMerchantLogoView.as_view(), name="merchant-public-logo"),
+    path("v1/companies/<uuid:company_id>/payment-integrations/", MerchantConnectionView.as_view(), name="merchant-connections"),
+    path("v1/companies/<uuid:company_id>/payment-integrations/branding/", MerchantBrandingView.as_view(), name="merchant-branding"),
+    path("v1/companies/<uuid:company_id>/payment-integrations/mercado-pago/start/", MercadoOAuthStartView.as_view(), name="merchant-mp-start"),
+    path("v1/companies/<uuid:company_id>/payment-integrations/mercado-pago/callback/", MercadoOAuthCallbackView.as_view(), name="merchant-mp-callback"),
+    path("v1/companies/<uuid:company_id>/orders/<uuid:order_id>/checkout/<str:action>/", MerchantOrderActionView.as_view(), name="merchant-order-checkout"),
+    path("webhooks/merchant/asaas/<uuid:connection_id>/", merchant_asaas_webhook, name="merchant-asaas-webhook"),
+    path("webhooks/merchant/mercado-pago/", merchant_mercado_webhook, name="merchant-mercado-webhook"),
     path("v1/public/signup/", PublicSignupView.as_view(), name="api-public-signup"),
     path("v1/public/trial/", PublicTrialSignupView.as_view(), name="api-public-trial"),
     path("v1/public/prices/", PublicPricesView.as_view(), name="api-public-prices"),
@@ -122,6 +137,7 @@ urlpatterns = [
         name="api-company-dashboard",
     ),
     path("v1/companies/<uuid:company_id>/notifications/", NotificationSummaryView.as_view(), name="api-company-notifications"),
+    path("v1/companies/<uuid:company_id>/events/", CompanyEventStreamView.as_view(), name="api-company-events"),
     path(
         "v1/companies/<uuid:company_id>/follow-ups/",
         FollowUpListView.as_view(),

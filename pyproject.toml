@@ -17,6 +17,8 @@ dependencies = [
     "psycopg[binary]>=3.2,<4",
     "pymupdf>=1.25,<2",
     "python-dotenv>=1.0,<2",
+    "redis>=6,<7",
+    "uvicorn>=0.34,<1",
     "whitenoise>=6.8,<7",
 ]
 

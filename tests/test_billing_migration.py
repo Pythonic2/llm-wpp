@@ -54,9 +54,10 @@ def test_old_checkout_cleanup_fails_closed_then_removes_attempts_and_ids():
         assert not BillingCheckout.objects.filter(pk=pending.pk).exists()
         assert not BillingEvent.objects.filter(event_id="legacy-event-test").exists()
         assert BillingCustomer.objects.filter(user_id=user.pk).exists()
-        assert Company.objects.get(pk=company.pk).plan.version == 3
+        migrated_company = MigrationExecutor(connection).loader.project_state([latest]).apps.get_model("saas", "Company")
+        assert migrated_company.objects.get(pk=company.pk).plan.version == 3
     finally:
-        MigrationExecutor(connection).migrate([latest])
+        MigrationExecutor(connection).migrate([("saas", "0041_alter_merchantcheckout_state")])
 
 
 @pytest.mark.django_db(transaction=True)
@@ -77,7 +78,7 @@ def test_new_migration_links_existing_numbers_to_default_unit():
         MigrationExecutor(connection).migrate([latest])
         assert WhatsAppNumber.objects.get(pk=number.pk).business_unit_id == unit.pk
     finally:
-        MigrationExecutor(connection).migrate([latest])
+        MigrationExecutor(connection).migrate([("saas", "0041_alter_merchantcheckout_state")])
 
 
 @pytest.mark.django_db(transaction=True)
@@ -110,4 +111,4 @@ def test_asaas_only_migration_removes_unpaid_legacy_and_fails_for_paid():
         assert BillingCheckout._meta.get_field("provider").default == "asaas"
         assert BillingCheckout._meta.get_field("payment_method").default == "credit_card"
     finally:
-        MigrationExecutor(connection).migrate([latest])
+        MigrationExecutor(connection).migrate([("saas", "0041_alter_merchantcheckout_state")])

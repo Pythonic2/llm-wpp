@@ -1,0 +1,332 @@
+"""Explicit merchant checkout creation, WhatsApp delivery and verified sale recording."""
+
+import logging
+import uuid
+from datetime import timedelta
+from decimal import Decimal
+
+import httpx
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+from rest_framework.exceptions import ValidationError
+
+from .merchant_providers import MerchantProviderError, _amount, asaas_request, create_checkout, mercado_request
+from .models import (CatalogItem, MerchantCheckout, MerchantPaymentConnection, Message, Order,
+                     PaymentMethod, Sale, SaleLine, SalePayment, SaleEvent, Conversation)
+from .order_review import validate_approved_lines
+from .events import queue_change
+from .services import customer_service_window, send_whatsapp_text
+
+logger = logging.getLogger(__name__)
+
+
+def public_url(checkout):
+    base = settings.GESTTECH_PUBLIC_URL.rstrip("/")
+    if not base.startswith("https://") and not settings.DEBUG:
+        raise ValidationError({"detail": "URL pública HTTPS não configurada."})
+    return f"{base}/order/{checkout.public_token}"
+
+
+def ensure_checkout(order):
+    with transaction.atomic():
+        order = Order.objects.select_for_update().select_related("conversation").get(pk=order.pk)
+        if order.status != Order.Status.APPROVED:
+            raise ValidationError({"detail": "Aprove o pedido antes de gerar o checkout."})
+        validate_approved_lines(order)
+        if order.total is None or order.total <= 0:
+            raise ValidationError({"total": "Total inválido."})
+        if order.payment_expires_at and order.payment_expires_at <= timezone.now():
+            raise ValidationError({"payment_expires_at": "Cobrança expirada."})
+        connection = MerchantPaymentConnection.objects.filter(company=order.company, provider=order.payment_provider,
+                                                               state=MerchantPaymentConnection.State.CONNECTED).first()
+        if connection is None:
+            raise ValidationError({"payment_provider": "Conecte a conta financeira desta empresa."})
+        if connection.environment == "production" and not settings.MERCHANT_PAYMENTS_ALLOW_PRODUCTION:
+            raise ValidationError({"detail": "Cobranças de produção ainda não habilitadas; sua conta pode ser conectada para validação."})
+        checkout = MerchantCheckout.objects.select_for_update().filter(order=order).first()
+        if checkout:
+            if checkout.connection_id != connection.pk or checkout.amount != order.total:
+                raise ValidationError({"detail": "Cobrança divergente; solicite conciliação."})
+            if checkout.state == MerchantCheckout.State.READY and (
+                order.payment_expires_at and order.payment_expires_at <= timezone.now()
+                or connection.provider == "asaas" and checkout.created_at + timedelta(hours=24) <= timezone.now()
+            ):
+                checkout.state = MerchantCheckout.State.EXPIRED
+                checkout.save(update_fields=["state", "updated_at"])
+                raise ValidationError({"detail": "Checkout expirado; crie um novo pedido após confirmar com o cliente."})
+            if checkout.state in {MerchantCheckout.State.READY, MerchantCheckout.State.PAID}:
+                return checkout
+            raise ValidationError({"detail": "Criação da cobrança em conciliação; não repita a operação."})
+        checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total)
+    try:
+        reference, url = create_checkout(checkout)
+    except MerchantProviderError:
+        MerchantCheckout.objects.filter(pk=checkout.pk, state=MerchantCheckout.State.CREATING).update(state=MerchantCheckout.State.REVIEW)
+        raise
+    with transaction.atomic():
+        checkout = MerchantCheckout.objects.select_for_update().get(pk=checkout.pk)
+        checkout.provider_reference, checkout.provider_url, checkout.state = reference, url, MerchantCheckout.State.READY
+        checkout.save(update_fields=["provider_reference", "provider_url", "state", "updated_at"])
+    return checkout
+
+
+def message_text(order, checkout):
+    lines = [f"Olá, {order.conversation.contact.name or 'cliente'}! Seu pedido foi conferido e está pronto para pagamento.", "", "Confira os itens:"]
+    for item in order.items:
+        lines.append(f"• {item['quantity']} × {item['name']} — R$ {item['line_total']}")
+    if order.discount_amount:
+        lines.append(f"Desconto: R$ {order.discount_amount}")
+    if order.shipping_amount:
+        lines.append(f"Frete/deslocamento: R$ {order.shipping_amount}")
+    if order.surcharge_amount:
+        lines.append(f"Acréscimos: R$ {order.surcharge_amount}")
+    lines += [f"Total: R$ {order.total}",
+              f"Pagamento: {'Pix' if order.payment_method == 'pix' else f'cartão em até {order.installments}x'}.",
+              "", "Confira e pague com segurança:", public_url(checkout)]
+    return "\n".join(lines)
+
+
+def send_order_checkout(order, checkout, *, resend=False):
+    with transaction.atomic():
+        order = Order.objects.select_for_update().select_related("conversation__contact", "conversation__whatsapp_number").get(pk=order.pk)
+        if checkout.state != MerchantCheckout.State.READY:
+            raise ValidationError({"detail": "Checkout indisponível para envio."})
+        if order.customer_notice_status == Order.CustomerNoticeStatus.SENDING:
+            return order
+        if order.customer_notice_status == Order.CustomerNoticeStatus.SENT and not resend:
+            return order
+        if resend and order.customer_notice_status == Order.CustomerNoticeStatus.SENT and order.customer_notice_sent_at and order.customer_notice_sent_at + timedelta(seconds=30) > timezone.now():
+            raise ValidationError({"detail": "Aguarde 30 segundos antes de reenviar o pedido."})
+        if order.customer_notice_status == Order.CustomerNoticeStatus.UNKNOWN:
+            raise ValidationError({"detail": "Resultado do envio incerto; confira a conversa antes de tentar novamente."})
+        if not customer_service_window(order.conversation)[0]:
+            order.customer_notice_status = Order.CustomerNoticeStatus.BLOCKED
+            order.customer_notice_error = "Janela de 24 horas encerrada; use um template aprovado."
+            order.save(update_fields=["customer_notice_status", "customer_notice_error", "updated_at"])
+            queue_change(company_id=order.company_id, kind="order")
+            return order
+        text = message_text(order, checkout)
+        key = f"merchant-order:{order.pk}"
+        if resend and order.customer_notice_status == Order.CustomerNoticeStatus.SENT:
+            attempts = Message.objects.filter(conversation=order.conversation, idempotency_key__startswith=f"{key}:resend-").count()
+            key = f"{key}:resend-{attempts + 1}"
+        outgoing, _ = Message.objects.get_or_create(
+            idempotency_key=key,
+            defaults={"company": order.company, "conversation": order.conversation,
+                      "external_id": f"merchant-pending:{uuid.uuid4()}", "direction": Message.Direction.OUTBOUND,
+                      "message_type": "text", "text": text, "status": Message.Status.PENDING},
+        )
+        if outgoing.status in {Message.Status.SENT, Message.Status.DELIVERED, Message.Status.READ}:
+            order.customer_notice_status = Order.CustomerNoticeStatus.SENT
+            order.save(update_fields=["customer_notice_status", "updated_at"])
+            return order
+        outgoing.text = text
+        outgoing.status = Message.Status.PENDING
+        outgoing.save(update_fields=["text", "status"])
+        order.customer_notice_status = Order.CustomerNoticeStatus.SENDING
+        order.customer_notice_error = ""
+        order.save(update_fields=["customer_notice_status", "customer_notice_error", "updated_at"])
+        queue_change(company_id=order.company_id, kind="order")
+    try:
+        external_id = send_whatsapp_text(order.conversation.whatsapp_number, order.conversation.contact.wa_id, text)
+    except Exception as exc:
+        logger.warning("Falha no envio de pedido; order_id=%s", order.pk)
+        definitive = isinstance(exc, ValueError) or isinstance(exc, httpx.HTTPStatusError) and 400 <= exc.response.status_code < 500
+        Order.objects.filter(pk=order.pk).update(
+            customer_notice_status=Order.CustomerNoticeStatus.FAILED if definitive else Order.CustomerNoticeStatus.UNKNOWN,
+            customer_notice_error="Envio rejeitado pelo WhatsApp." if definitive else "Resultado incerto; confira a conversa.",
+        )
+        if definitive:
+            Message.objects.filter(pk=outgoing.pk).update(status=Message.Status.FAILED)
+        queue_change(company_id=order.company_id, kind="order")
+        return Order.objects.get(pk=order.pk)
+    now = timezone.now()
+    Message.objects.filter(pk=outgoing.pk).update(external_id=external_id, status=Message.Status.SENT, sent_at=now)
+    Order.objects.filter(pk=order.pk).update(customer_notice_status=Order.CustomerNoticeStatus.SENT,
+                                              customer_notice_error="", customer_notice_sent_at=now)
+    Conversation.objects.filter(pk=order.conversation_id).update(last_message_at=now)
+    queue_change(company_id=order.company_id, kind="order")
+    return Order.objects.get(pk=order.pk)
+
+
+def _sale_from_payment(checkout, receipts):
+    order = checkout.order
+    existing = Sale.objects.filter(order=order, status=Sale.Status.CONFIRMED).first()
+    if existing:
+        if existing.external_source != checkout.connection.provider or existing.external_reference != str(checkout.pk):
+            raise MerchantProviderError("Pedido já possui outra venda; conciliação manual necessária.")
+        sale = existing
+    else:
+        lines = order.items
+        sale = Sale.objects.create(
+            company=order.company, business_unit=order.business_unit, contact=order.conversation.contact,
+            conversation=order.conversation, order=order, responsible=order.approved_by,
+            responsible_name=(order.approved_by.get_full_name() or order.approved_by.username) if order.approved_by else "",
+            confirmed_by=order.approved_by, sold_at=timezone.now(), subtotal=order.subtotal,
+            discount_amount=order.discount_amount, total=order.total, attribution=Sale.Attribution.AI,
+            ai_evidence_message=order.source_message, external_source=checkout.connection.provider,
+            external_reference=str(checkout.pk), idempotency_key=f"merchant:{checkout.pk}", payload_hash=str(checkout.pk),
+        )
+        for line in lines:
+            item = CatalogItem.objects.filter(pk=line["catalog_item_id"], company=order.company).first()
+            SaleLine.objects.create(sale=sale, catalog_item=item, name=line["name"], kind=line["kind"],
+                                    quantity=Decimal(line["quantity"]), unit=line["unit"],
+                                    unit_price=Decimal(line["unit_price"]), discount_amount=Decimal(line["discount_amount"]),
+                                    line_total=Decimal(line["line_total"]), unit_cost=item.unit_cost if item else None)
+        SaleEvent.objects.create(sale=sale, actor=None, kind="merchant_payment_confirmed", details={"provider": checkout.connection.provider})
+    for payment_id, amount, method, fee in receipts:
+        SalePayment.objects.get_or_create(sale=sale, idempotency_key=f"merchant:{payment_id}", defaults={
+            "kind": SalePayment.Kind.RECEIPT, "amount": amount, "occurred_at": timezone.now(),
+            "method_name": method, "fee_amount": fee, "payload_hash": str(checkout.pk),
+        })
+    return sale
+
+
+def _refund_payment(checkout, payment_id, amount, method):
+    """Reverse only a receipt previously attributed to this checkout."""
+    with transaction.atomic():
+        sale = Sale.objects.select_for_update().filter(
+            order=checkout.order, external_source=checkout.connection.provider,
+            external_reference=str(checkout.pk), status__in=[Sale.Status.CONFIRMED, Sale.Status.CANCELLED],
+        ).first()
+        if sale is None:
+            raise MerchantProviderError("Reembolso sem venda conciliada.")
+        receipt = SalePayment.objects.filter(sale=sale, kind=SalePayment.Kind.RECEIPT,
+                                             idempotency_key=f"merchant:{payment_id}").first()
+        if receipt is None or receipt.amount != amount:
+            raise MerchantProviderError("Reembolso divergente do recebimento.")
+        SalePayment.objects.get_or_create(sale=sale, idempotency_key=f"merchant-refund:{payment_id}", defaults={
+            "kind": SalePayment.Kind.REFUND, "amount": amount, "occurred_at": timezone.now(),
+            "method_name": method, "related_receipt": receipt, "payload_hash": str(checkout.pk),
+        })
+        SaleEvent.objects.get_or_create(sale=sale, kind=f"merchant_refund:{payment_id}"[:32],
+                                        defaults={"actor": None, "details": {"provider": checkout.connection.provider}})
+        refunded_total = sum(sale.payments.filter(kind=SalePayment.Kind.REFUND).values_list("amount", flat=True), Decimal("0"))
+        if refunded_total >= checkout.amount:
+            sale.status = Sale.Status.CANCELLED
+            sale.cancelled_at = timezone.now()
+            sale.cancellation_reason = "Reembolso integral confirmado pelo provedor."
+            sale.save(update_fields=["status", "cancelled_at", "cancellation_reason", "updated_at"])
+            MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REFUNDED)
+
+
+def reconcile_asaas_checkout(checkout):
+    result = asaas_request(checkout.connection, "GET", "/payments", params={"checkoutSession": checkout.provider_reference, "limit": 100})
+    rows = result.get("data")
+    if not isinstance(rows, list) or result.get("hasMore") or len(rows) > 100:
+        raise MerchantProviderError("Cobranças Asaas ainda não conciliadas.")
+    if not rows:
+        return False
+    expected_method = "PIX" if checkout.order.payment_method == "pix" else "CREDIT_CARD"
+    if any(not isinstance(row, dict) or row.get("checkoutSession") != checkout.provider_reference
+           or row.get("billingType") != expected_method or not str(row.get("id") or "").startswith("pay_")
+           or _amount(row.get("value")) <= 0 for row in rows):
+        raise MerchantProviderError("Cobranças Asaas divergentes.")
+    if sum((_amount(row["value"]) for row in rows), Decimal("0")) != checkout.amount:
+        raise MerchantProviderError("Total das cobranças Asaas divergente.")
+    confirmed = [row for row in rows if row.get("status") in {"CONFIRMED", "RECEIVED"}]
+    refunded = [row for row in rows if row.get("status") == "REFUNDED"]
+    disputed = [row for row in rows if row.get("status") in {"CHARGEBACK_REQUESTED", "CHARGEBACK_DISPUTE"}]
+    for row in refunded:
+        _refund_payment(checkout, str(row["id"]), _amount(row["value"]), expected_method)
+    if disputed:
+        MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
+        raise MerchantProviderError("Contestação de pagamento; conciliação manual necessária.")
+    if not confirmed:
+        return bool(refunded)
+    receipts = []
+    for row in confirmed:
+        amount = _amount(row["value"])
+        net = _amount(row.get("netValue"))
+        receipts.append((str(row["id"]), amount, expected_method, amount - net if 0 <= net <= amount else None))
+    with transaction.atomic():
+        checkout = MerchantCheckout.objects.select_for_update().select_related("order__conversation__contact", "connection").get(pk=checkout.pk)
+        new_payment = checkout.state != MerchantCheckout.State.PAID
+        _sale_from_payment(checkout, receipts)
+        checkout.state = MerchantCheckout.State.PAID
+        checkout.payment_id = str(confirmed[0]["id"])
+        if not checkout.paid_at:
+            checkout.paid_at = timezone.now()
+        checkout.save(update_fields=["state", "payment_id", "paid_at", "updated_at"])
+    if new_payment and checkout.connection.send_payment_confirmation:
+        send_payment_confirmation(checkout)
+    return True
+
+
+def reconcile_payment(checkout, payment_id):
+    connection = checkout.connection
+    if connection.provider == MerchantPaymentConnection.Provider.ASAAS:
+        return reconcile_asaas_checkout(checkout)
+    else:
+        if not payment_id.isdecimal() or len(payment_id) > 30:
+            raise MerchantProviderError("Identificador de pagamento inválido.")
+        payment = mercado_request(connection, "GET", f"/v1/payments/{payment_id}")
+        if str(payment.get("collector_id")) != connection.account_id:
+            raise MerchantProviderError("Pagamento pertence a outra conta vendedora.")
+        if payment.get("status") not in {"approved", "refunded", "charged_back", "in_mediation"}:
+            return False
+        if payment.get("live_mode") is not (connection.environment == "production"):
+            MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
+            raise MerchantProviderError("Ambiente do pagamento divergente; conciliação manual necessária.")
+        if payment.get("payment_type_id") != ("bank_transfer" if checkout.order.payment_method == "pix" else "credit_card"):
+            MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
+            raise MerchantProviderError("Forma de pagamento divergente; conciliação manual necessária.")
+        amount = _amount(payment.get("transaction_amount"))
+        details = payment.get("transaction_details") or {}
+        net = _amount(details.get("net_received_amount")) if isinstance(details, dict) else Decimal("-1")
+        fee = amount - net if 0 <= net <= amount else None
+        method = payment["payment_type_id"]
+    if (str(payment.get("external_reference")) != str(checkout.pk)
+            or amount != checkout.amount or str(payment.get("id")) != payment_id):
+        raise MerchantProviderError("Pagamento divergente; conciliação manual necessária.")
+    if payment.get("status") == "refunded":
+        _refund_payment(checkout, payment_id, amount, method)
+        return True
+    if payment.get("status") in {"charged_back", "in_mediation"}:
+        MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
+        raise MerchantProviderError("Pagamento contestado; conciliação manual necessária.")
+    if payment.get("status") != "approved":
+        return False
+    with transaction.atomic():
+        checkout = MerchantCheckout.objects.select_for_update().select_related("order__conversation__contact", "connection").get(pk=checkout.pk)
+        if checkout.state == MerchantCheckout.State.PAID:
+            return True
+        if checkout.state != MerchantCheckout.State.READY:
+            raise MerchantProviderError("Checkout não está pronto para pagamento.")
+        checkout.state, checkout.payment_id, checkout.paid_at = MerchantCheckout.State.PAID, payment_id, timezone.now()
+        _sale_from_payment(checkout, [(payment_id, amount, method, fee)])
+        checkout.save(update_fields=["state", "payment_id", "paid_at", "updated_at"])
+    if connection.send_payment_confirmation:
+        send_payment_confirmation(checkout)
+    return True
+
+
+def send_payment_confirmation(checkout):
+    """A verified payment can trigger one best-effort, idempotent Meta notification."""
+    order = checkout.order
+    if not customer_service_window(order.conversation)[0]:
+        return False
+    with transaction.atomic():
+        outgoing, created = Message.objects.get_or_create(
+            idempotency_key=f"merchant-paid:{checkout.pk}",
+            defaults={"company": order.company, "conversation": order.conversation,
+                      "external_id": f"merchant-paid-pending:{checkout.pk}", "direction": Message.Direction.OUTBOUND,
+                      "message_type": "text", "status": Message.Status.PENDING,
+                      "text": (f"Olá, {order.conversation.contact.name or 'cliente'}! Recebemos a confirmação do pagamento "
+                               f"do pedido {str(order.pk)[:8].upper()}, no valor de R$ {order.total}. Obrigado pela preferência!")},
+        )
+        if not created:
+            return False
+    try:
+        external_id = send_whatsapp_text(order.conversation.whatsapp_number, order.conversation.contact.wa_id, outgoing.text)
+    except Exception as exc:
+        definitive = isinstance(exc, ValueError) or isinstance(exc, httpx.HTTPStatusError) and 400 <= exc.response.status_code < 500
+        if definitive:
+            Message.objects.filter(pk=outgoing.pk).update(status=Message.Status.FAILED)
+        logger.warning("Confirmação de pagamento não enviada; order_id=%s", order.pk)
+        return False
+    now = timezone.now()
+    Message.objects.filter(pk=outgoing.pk).update(external_id=external_id, status=Message.Status.SENT, sent_at=now)
+    Conversation.objects.filter(pk=order.conversation_id).update(last_message_at=now)
+    return True

@@ -216,19 +216,38 @@ class OrderSerializer(serializers.ModelSerializer):
     customer_name = serializers.CharField(source="conversation.contact.name", read_only=True)
     customer_phone = serializers.SerializerMethodField()
     approved_by = UserSerializer(read_only=True)
+    checkout_state = serializers.SerializerMethodField()
+    checkout_url = serializers.SerializerMethodField()
 
     class Meta:
         model = Order
         fields = (
             "id", "business_unit_id", "conversation", "contact_id", "customer_name", "customer_phone", "status", "items",
-            "total", "requested_for", "notes", "summary", "approved_by", "decided_at",
-            "customer_notice_status", "customer_notice_error", "customer_notice_sent_at",
+            "subtotal", "discount_amount", "surcharge_amount", "shipping_amount", "total",
+            "payment_provider", "payment_method", "installments", "payment_expires_at", "commercial_notes",
+            "requested_for", "notes", "summary", "approved_by", "decided_at",
+            "customer_notice_status", "customer_notice_error", "customer_notice_sent_at", "checkout_state", "checkout_url",
             "created_at", "updated_at",
         )
         read_only_fields = fields
 
     def get_customer_phone(self, obj):
         return obj.conversation.contact.phone or obj.conversation.contact.wa_id
+
+    def get_checkout_state(self, obj):
+        from .models import MerchantCheckout
+        try:
+            return obj.merchant_checkout.state
+        except MerchantCheckout.DoesNotExist:
+            return None
+
+    def get_checkout_url(self, obj):
+        from .models import MerchantCheckout
+        from django.conf import settings
+        try:
+            return settings.GESTTECH_PUBLIC_URL.rstrip("/") + f"/order/{obj.merchant_checkout.public_token}"
+        except MerchantCheckout.DoesNotExist:
+            return None
 
 
 class ConversationSerializer(serializers.ModelSerializer):

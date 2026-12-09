@@ -22,8 +22,8 @@ from .commercial import (
     record_payment, sale_financials,
 )
 from .models import (
-    BusinessUnitEvent, CatalogCategory, CatalogItem, Contact, Conversation, MediaAsset, Message,
-    PaymentMethod, Sale, SaleEvent, SaleExpense, SaleLine, SalePayment,
+    BusinessUnitEvent, CatalogCategory, CatalogItem, Contact, Conversation, MediaAsset, MerchantCheckout, Message,
+    Order, PaymentMethod, Sale, SaleEvent, SaleExpense, SaleLine, SalePayment,
 )
 
 
@@ -496,7 +496,7 @@ class FinanceDashboardView(APIView):
         receipts = sum((p.amount for p in payments if p.kind == SalePayment.Kind.RECEIPT), ZERO)
         refunds = sum((p.amount for p in payments if p.kind == SalePayment.Kind.REFUND), ZERO)
         timeline = {}
-        by_kind, by_category, by_item, by_attendant, by_method = {}, {}, {}, {}, {}
+        by_kind, by_category, by_item, by_attendant, by_method, by_gateway, by_unit = {}, {}, {}, {}, {}, {}, {}
         cost_coverage = {"complete": 0, "partial": 0, "absent": 0}
         known_costs = ZERO
         complete_result = ZERO
@@ -509,6 +509,8 @@ class FinanceDashboardView(APIView):
             bucket = _bucket_date(sale.sold_at, interval).isoformat()
             _add_breakdown(timeline, bucket, sale.total)
             _add_breakdown(by_attendant, sale.responsible_name or "Sem responsável", sale.total)
+            _add_breakdown(by_gateway, {"asaas": "Asaas", "mercado_pago": "Mercado Pago"}.get(sale.external_source, "Outros canais"), sale.total)
+            _add_breakdown(by_unit, sale.business_unit.name if sale.business_unit_id else "Sem unidade", sale.total)
             financial = sale_financials(sale)
             cost_coverage[financial["cost_data"]] += 1
             known_costs += Decimal(financial["known_costs"])
@@ -540,6 +542,18 @@ class FinanceDashboardView(APIView):
         for payment in payments:
             amount = payment.amount if payment.kind == SalePayment.Kind.RECEIPT else -payment.amount
             _add_breakdown(by_method, payment.method_name or "Não informado", amount)
+        provider_fees = sum((p.fee_amount for p in payments if p.kind == SalePayment.Kind.RECEIPT and p.fee_amount is not None), ZERO)
+        unpaid_sales = sum((Decimal(sale_financials(sale)["outstanding"]) for sale in sales), ZERO)
+        approved_orders = Order.objects.filter(company=company, status=Order.Status.APPROVED,
+                                                decided_at__gte=start, decided_at__lt=end)
+        payment_waiting = MerchantCheckout.objects.filter(order__in=approved_orders, state=MerchantCheckout.State.READY)
+        if request.query_params.get("business_unit_id"):
+            selected_unit = resolve_unit(company, request.query_params["business_unit_id"], active=False)
+            approved_orders = approved_orders.filter(business_unit=selected_unit)
+            payment_waiting = payment_waiting.filter(order__business_unit=selected_unit)
+        paid_orders = MerchantCheckout.objects.filter(order__in=approved_orders, state=MerchantCheckout.State.PAID).count()
+        approved_count = approved_orders.count()
+        waiting_total = payment_waiting.aggregate(value=Sum("amount"))["value"] or ZERO
         period_length = end - start
         previous_total = _filter_sales(request, company, include_sale_dates=False).filter(
             status=Sale.Status.CONFIRMED,
@@ -570,6 +584,13 @@ class FinanceDashboardView(APIView):
             "confirmed_sales": count, "registered_revenue": str(total),
             "average_ticket": str(money(total / count)) if count else "0.00",
             "received_net": str(money(receipts - refunds)),
+            "received_after_known_fees": str(money(receipts - refunds - provider_fees)),
+            "provider_fees": str(money(provider_fees)),
+            "outstanding_sales": str(money(unpaid_sales)),
+            "orders_awaiting_payment": payment_waiting.count(),
+            "orders_awaiting_payment_value": str(money(waiting_total)),
+            "order_payment_conversion": {"approved": approved_count, "paid": paid_orders,
+                                         "rate_percent": str(money(Decimal(paid_orders) * 100 / approved_count)) if approved_count else None},
             "ai_assisted_sales": len(assisted), "ai_assisted_revenue": str(assisted_total),
             "cancelled_sales": cancelled.count(),
             "cancelled_value": str(money(cancelled.aggregate(value=Sum("total"))["value"] or ZERO)),
@@ -595,6 +616,7 @@ class FinanceDashboardView(APIView):
             "timeline": _breakdown_rows(timeline), "by_kind": _breakdown_rows(by_kind),
             "by_category": _breakdown_rows(by_category), "by_item": _breakdown_rows(by_item)[:20],
             "by_attendant": _breakdown_rows(by_attendant), "by_payment_method": _breakdown_rows(by_method),
+            "by_gateway": _breakdown_rows(by_gateway), "by_unit": _breakdown_rows(by_unit),
         })
 
 

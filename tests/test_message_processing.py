@@ -1,3 +1,4 @@
+from datetime import timedelta
 from unittest.mock import Mock, patch
 from django.utils import timezone
 
@@ -268,6 +269,36 @@ def test_delivered_hot_lead_alert_is_not_repeated_for_new_details(send, details,
     details.assert_called_once()
 
 
+@patch("saas.tasks.notify_hot_lead.apply_async")
+@patch("saas.tasks.send_whatsapp_text", return_value="wamid.quiet.alert")
+def test_hot_lead_alert_waits_for_conversation_to_settle(send, queue, tenant_data):
+    company = tenant_data["company"]
+    company.hot_lead_notifications_enabled = True
+    company.hot_lead_notification_phone = "5511999990000"
+    company.save(update_fields=["hot_lead_notifications_enabled", "hot_lead_notification_phone"])
+    conversation = tenant_data["conversation"]
+    conversation.lead_temperature = Conversation.LeadTemperature.HOT
+    conversation.last_message_at = timezone.now()
+    conversation.save(update_fields=["lead_temperature", "last_message_at"])
+
+    notify_hot_lead.run(conversation.pk)
+    queue.assert_called_once()
+    send.assert_not_called()
+    conversation.refresh_from_db()
+    assert not conversation.hot_lead_notification_message_id
+
+    conversation.last_message_at = timezone.now() - timedelta(minutes=2)
+    conversation.save(update_fields=["last_message_at"])
+    notify_hot_lead.run(conversation.pk)
+    send.assert_called_once()
+    conversation.refresh_from_db()
+    assert conversation.hot_lead_notification_message_id == "wamid.quiet.alert"
+    conversation.lead_temperature = Conversation.LeadTemperature.WARM
+    conversation.save(update_fields=["lead_temperature"])
+    notify_hot_lead.run(conversation.pk)
+    send.assert_called_once()
+
+
 @patch("saas.tasks.notify_pending_order.delay")
 @patch("saas.tasks.analyze_sales_conversation")
 def test_order_analysis_stops_while_approval_is_pending_and_requires_new_request(
@@ -328,7 +359,14 @@ def test_ai_order_requires_active_catalog_item_and_ignores_generated_price(
     with django_capture_on_commit_callbacks(execute=True):
         analyze_conversation.run(tenant_data["conversation"].pk)
     order = Order.objects.get(conversation=tenant_data["conversation"])
-    assert order.items == [{"catalog_item_id": str(item.pk), "name": "Instalação", "quantity": "1", "unit_price": None}]
+    assert len(order.items) == 1
+    assert order.items[0]["catalog_item_id"] == str(item.pk)
+    assert order.items[0]["name"] == "Instalação"
+    assert order.items[0]["quantity"] == "1"
+    assert order.items[0]["unit_price"] is None
+    assert order.items[0]["evidence_message_id"] == source.pk
+    assert order.items[0]["evidence_text"] == source.text
+    assert order.items[0]["reviewed"] is False
     assert order.total is None
     assert order.business_unit_id == item.business_unit_id
     notify.assert_called_once()
@@ -554,7 +592,7 @@ def test_order_analysis_rejects_missing_or_cross_tenant_source(analysis, tenant_
     assert not Order.objects.filter(conversation=tenant_data["conversation"]).exists()
 
 
-@patch("saas.tasks.notify_hot_lead.delay")
+@patch("saas.tasks.notify_hot_lead.apply_async")
 @patch("saas.tasks.analyze_sales_conversation")
 def test_hot_lead_notification_is_queued_until_delivery_is_confirmed(
     analysis, notify, tenant_data, django_capture_on_commit_callbacks
@@ -577,7 +615,7 @@ def test_hot_lead_notification_is_queued_until_delivery_is_confirmed(
         analyze_conversation.run(tenant_data["conversation"].pk)
     tenant_data["conversation"].refresh_from_db()
     assert tenant_data["conversation"].hot_lead_notified_at is None
-    notify.assert_called_once_with(tenant_data["conversation"].pk)
+    notify.assert_called_once_with(args=[tenant_data["conversation"].pk], countdown=90)
 
     with django_capture_on_commit_callbacks(execute=True):
         analyze_conversation.run(tenant_data["conversation"].pk)

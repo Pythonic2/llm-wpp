@@ -46,6 +46,8 @@ class Company(models.Model):
         blank=True,
         help_text="WhatsApp que recebe alertas de conversas quentes e pedidos, com DDI e DDD",
     )
+    checkout_logo_asset = models.ForeignKey("MediaAsset", null=True, blank=True, on_delete=models.SET_NULL,
+                                            related_name="checkout_brand_companies")
     users = models.ManyToManyField(settings.AUTH_USER_MODEL, through="Membership", related_name="companies")
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -292,6 +294,15 @@ class Order(models.Model):
     status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING)
     items = models.JSONField(default=list, blank=True)
     total = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    subtotal = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    discount_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    surcharge_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    shipping_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    payment_provider = models.CharField(max_length=16, blank=True)
+    payment_method = models.CharField(max_length=12, blank=True)
+    installments = models.PositiveSmallIntegerField(default=1)
+    payment_expires_at = models.DateTimeField(null=True, blank=True)
+    commercial_notes = models.TextField(blank=True)
     requested_for = models.CharField(max_length=200, blank=True)
     notes = models.TextField(blank=True)
     summary = models.TextField(blank=True)
@@ -327,6 +338,75 @@ class Order(models.Model):
             raise ValidationError("Conversa pertence a outra empresa.")
         if self.business_unit_id and self.business_unit.company_id != self.company_id:
             raise ValidationError("Unidade pertence a outra empresa.")
+
+
+class MerchantPaymentConnection(models.Model):
+    class Provider(models.TextChoices):
+        ASAAS = "asaas", "Asaas"
+        MERCADO_PAGO = "mercado_pago", "Mercado Pago"
+
+    class State(models.TextChoices):
+        CONNECTED = "connected", "Conectada"
+        DISCONNECTED = "disconnected", "Desconectada"
+        REVIEW = "review", "Requer atenção"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="merchant_payment_connections")
+    provider = models.CharField(max_length=16, choices=Provider.choices)
+    environment = models.CharField(max_length=12, default="sandbox")
+    state = models.CharField(max_length=16, choices=State.choices, default=State.DISCONNECTED)
+    credentials_encrypted = models.TextField(blank=True, editable=False)
+    credentials_hint = models.CharField(max_length=16, blank=True)
+    account_id = models.CharField(max_length=100, blank=True)
+    account_name = models.CharField(max_length=160, blank=True)
+    webhook_token_encrypted = models.TextField(blank=True, editable=False)
+    webhook_id = models.CharField(max_length=100, blank=True)
+    token_expires_at = models.DateTimeField(null=True, blank=True)
+    validated_at = models.DateTimeField(null=True, blank=True)
+    is_default = models.BooleanField(default=False)
+    send_payment_confirmation = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["company", "provider"], name="unique_company_merchant_provider"),
+            models.UniqueConstraint(fields=["company"], condition=models.Q(is_default=True), name="unique_company_default_merchant_provider"),
+        ]
+
+
+class MerchantCheckout(models.Model):
+    class State(models.TextChoices):
+        CREATING = "creating", "Criando cobrança"
+        READY = "ready", "Pronta"
+        PAID = "paid", "Paga"
+        REFUNDED = "refunded", "Reembolsada"
+        CANCELLED = "cancelled", "Cancelada"
+        EXPIRED = "expired", "Expirada"
+        REVIEW = "review", "Conciliação necessária"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order = models.OneToOneField(Order, on_delete=models.RESTRICT, related_name="merchant_checkout")
+    connection = models.ForeignKey(MerchantPaymentConnection, on_delete=models.RESTRICT)
+    public_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    state = models.CharField(max_length=12, choices=State.choices, default=State.CREATING)
+    provider_reference = models.CharField(max_length=120, blank=True)
+    provider_url = models.URLField(max_length=1000, blank=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    payment_id = models.CharField(max_length=120, blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class MerchantWebhookEvent(models.Model):
+    connection = models.ForeignKey(MerchantPaymentConnection, on_delete=models.CASCADE)
+    event_id = models.CharField(max_length=160)
+    checkout = models.ForeignKey(MerchantCheckout, on_delete=models.CASCADE, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["connection", "event_id"], name="unique_merchant_webhook_event")]
 
 
 class OrderStatusEvent(models.Model):

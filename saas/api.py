@@ -16,6 +16,7 @@ from django.db.models import Count, F, OuterRef, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce
 from django.http import FileResponse
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from redis.exceptions import LockError, RedisError
@@ -77,6 +78,7 @@ from .meta import (
 )
 from .billing import accessible_companies, assert_number_capacity, company_billing_available
 from .business_units import resolve_unit
+from .order_review import decimal_value, prepare_lines, validate_approved_lines
 from .team_invites import queue_team_invite
 
 User = get_user_model()
@@ -836,7 +838,7 @@ class OrderListView(APIView):
     def get(self, request, company_id):
         company, _ = _company_for_request(request, company_id)
         queryset = Order.objects.filter(company=company).select_related(
-            "conversation__contact", "approved_by"
+            "conversation__contact", "approved_by", "merchant_checkout"
         ).order_by("-created_at")
         if request.query_params.get("business_unit_id"):
             unit = resolve_unit(company, request.query_params["business_unit_id"], active=False)
@@ -861,7 +863,52 @@ class OrderDetailView(APIView):
 
     def patch(self, request, company_id, order_id):
         company, _ = _company_for_request(request, company_id, "admin")
-        if not isinstance(request.data, dict) or set(request.data) != {"catalog_item_id"}:
+        if not isinstance(request.data, dict):
+            raise ValidationError({"detail": "Dados inválidos."})
+        if "items" in request.data:
+            allowed = {"items", "discount_amount", "surcharge_amount", "shipping_amount", "payment_provider", "payment_method", "installments", "payment_expires_at", "commercial_notes"}
+            if set(request.data) - allowed:
+                raise ValidationError({"detail": "Campos não permitidos."})
+            with transaction.atomic():
+                order = generics.get_object_or_404(Order.objects.select_for_update().select_related("conversation"), company=company, pk=order_id)
+                if order.status != Order.Status.PENDING:
+                    raise ValidationError({"detail": "Pedido já decidido; crie uma nova revisão antes de alterar valores."})
+                lines, subtotal = prepare_lines(order, request.data["items"])
+                discount = decimal_value(request.data.get("discount_amount", order.discount_amount), "discount_amount")
+                surcharge = decimal_value(request.data.get("surcharge_amount", order.surcharge_amount), "surcharge_amount")
+                shipping = decimal_value(request.data.get("shipping_amount", order.shipping_amount), "shipping_amount")
+                if discount > subtotal:
+                    raise ValidationError({"discount_amount": "Desconto excede o subtotal."})
+                total = subtotal - discount + surcharge + shipping
+                if total <= 0 or total > 9999999999:
+                    raise ValidationError({"total": "Total inválido."})
+                provider = request.data.get("payment_provider", order.payment_provider)
+                method = request.data.get("payment_method", order.payment_method)
+                try:
+                    installments = int(request.data.get("installments", order.installments))
+                except (TypeError, ValueError):
+                    raise ValidationError({"installments": "Quantidade inválida."}) from None
+                if provider not in {"", "asaas", "mercado_pago"} or method not in {"", "pix", "credit_card"}:
+                    raise ValidationError({"payment_method": "Provedor ou forma de pagamento inválidos."})
+                if not 1 <= installments <= 12 or (method != "credit_card" and installments != 1):
+                    raise ValidationError({"installments": "Parcelamento inválido para a forma de pagamento."})
+                expiration = order.payment_expires_at
+                if "payment_expires_at" in request.data:
+                    raw_expiration = request.data["payment_expires_at"]
+                    expiration = parse_datetime(raw_expiration) if isinstance(raw_expiration, str) and raw_expiration else None
+                    if raw_expiration and (expiration is None or timezone.is_naive(expiration)
+                                           or not timezone.now() < expiration <= timezone.now() + timedelta(days=30)):
+                        raise ValidationError({"payment_expires_at": "Escolha uma data futura em até 30 dias."})
+                if provider == "asaas" and expiration and not timezone.now() + timedelta(minutes=15) <= expiration <= timezone.now() + timedelta(hours=24):
+                    raise ValidationError({"payment_expires_at": "No Asaas, escolha validade entre 15 minutos e 24 horas."})
+                order.items, order.subtotal, order.discount_amount = lines, subtotal, discount
+                order.surcharge_amount, order.shipping_amount, order.total = surcharge, shipping, total
+                order.payment_provider, order.payment_method, order.installments = provider, method, installments
+                order.payment_expires_at = expiration
+                order.commercial_notes = str(request.data.get("commercial_notes", order.commercial_notes))[:2000]
+                order.save(update_fields=("items", "subtotal", "discount_amount", "surcharge_amount", "shipping_amount", "total", "payment_provider", "payment_method", "installments", "payment_expires_at", "commercial_notes", "updated_at"))
+            return Response(OrderSerializer(order).data)
+        if set(request.data) != {"catalog_item_id"}:
             raise ValidationError({"catalog_item_id": "Selecione um item do catálogo."})
         try:
             item_id = uuid.UUID(str(request.data["catalog_item_id"]))
@@ -883,10 +930,15 @@ class OrderDetailView(APIView):
             if item is None:
                 raise ValidationError({"catalog_item_id": "Item não disponível nesta empresa e unidade."})
             quantity = str(order.items[0].get("quantity") or "")[:100] if order.items and isinstance(order.items[0], dict) else ""
-            order.items = [{"catalog_item_id": str(item.pk), "name": item.name, "quantity": quantity, "unit_price": None}]
+            previous = order.items[0] if order.items and isinstance(order.items[0], dict) else {}
+            order.items = [{"catalog_item_id": str(item.pk), "name": item.name, "kind": item.kind,
+                            "quantity": quantity, "unit_price": None, "reviewed": False,
+                            "evidence_message_id": previous.get("evidence_message_id"),
+                            "evidence_text": previous.get("evidence_text", ""), "source": previous.get("source", "human")}]
             order.business_unit = unit
             order.total = None
-            order.save(update_fields=("items", "business_unit", "total", "updated_at"))
+            order.subtotal = None
+            order.save(update_fields=("items", "business_unit", "subtotal", "total", "updated_at"))
         return Response(OrderSerializer(order).data)
 
 
@@ -1001,8 +1053,12 @@ class OrderDecisionView(APIView):
             )
             if order.status != Order.Status.PENDING:
                 raise ValidationError({"detail": "Este pedido já foi decidido."})
-            if target == Order.Status.APPROVED and not order.items:
-                raise ValidationError({"detail": "Associe um item do catálogo antes de aprovar."})
+            if target == Order.Status.APPROVED:
+                validate_approved_lines(order)
+                if order.total is None or order.total <= 0:
+                    raise ValidationError({"total": "Confirme o total do pedido."})
+                if not order.payment_provider or not order.payment_method:
+                    raise ValidationError({"payment_method": "Configure a forma de pagamento."})
             previous = order.status
             order.status = target
             order.approved_by = request.user
@@ -1013,7 +1069,9 @@ class OrderDecisionView(APIView):
                 order=order, company=company, actor=request.user,
                 previous_status=previous, new_status=target,
             )
-        return Response(OrderSerializer(_send_order_decision_notice(order)).data)
+        if target == Order.Status.REJECTED:
+            return Response(OrderSerializer(_send_order_decision_notice(order)).data)
+        return Response(OrderSerializer(order).data)
 
 
 class ContactListView(CompanyModelListCreateView):

@@ -4,6 +4,7 @@ import logging
 import mimetypes
 import re
 import unicodedata
+import uuid
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -18,6 +19,7 @@ from redis.exceptions import LockError
 
 from .models import BusinessUnit, CatalogItem, CoexistenceWebhookBatch, Company, Conversation, FollowUpAttempt, KnowledgeChunk, KnowledgeDocument, MediaAsset, Message, Order
 from .coexistence import process_app_history
+from .events import queue_change
 from .services import (
     answer_with_rag,
     analyze_sales_conversation,
@@ -60,6 +62,26 @@ def _normalized_catalog_name(value):
     decomposed = unicodedata.normalize("NFKD", value.casefold())
     unaccented = "".join(char for char in decomposed if not unicodedata.combining(char))
     return " ".join(re.split(r"[\W_]+", unaccented)).strip()
+
+
+def _suggest_order_items(conversation, unit, messages):
+    """Suggest catalog matches only from literal customer messages; never set price or review."""
+    normalized = [(message, set(_normalized_catalog_name(message.text).split())) for message in messages if message.text]
+    requested_tokens = set().union(*(tokens for _, tokens in normalized)) if normalized else set()
+    suggestions = []
+    for item in CatalogItem.objects.filter(company_id=conversation.company_id, business_unit=unit, is_active=True):
+        name_tokens = {token for token in _normalized_catalog_name(item.name).split()
+                       if token not in {"de", "da", "do", "com", "para", "e", "o", "a"}}
+        shared = name_tokens & requested_tokens
+        minimum = 1 if len(name_tokens) == 1 else max(2, (2 * len(name_tokens) + 2) // 3)
+        if not name_tokens or len(shared) < minimum:
+            continue
+        evidence = max(normalized, key=lambda pair: len(name_tokens & pair[1]))[0]
+        suggestions.append({"catalog_item_id": str(item.pk), "name": item.name, "kind": item.kind,
+                            "quantity": "1", "unit_price": None, "source": "ai", "reviewed": False,
+                            "confidence": round(len(shared) / len(name_tokens), 2),
+                            "evidence_message_id": evidence.pk, "evidence_text": evidence.text[:1000]})
+    return suggestions[:30]
 
 
 def _catalog_order_items(conversation, source, items):
@@ -107,7 +129,9 @@ def _catalog_order_items(conversation, source, items):
             return None
         canonical.append({
             "catalog_item_id": str(item.pk), "name": item.name,
-            "quantity": str(proposed.get("quantity") or "")[:100], "unit_price": None,
+            "kind": item.kind, "quantity": str(proposed.get("quantity") or "")[:100], "unit_price": None,
+            "evidence_message_id": source.pk, "evidence_text": source.text[:1000],
+            "source": "ai", "reviewed": False,
         })
     return unit.pk, canonical
 
@@ -180,7 +204,7 @@ def _prepare_direct_service_order(conversation):
         source_message=source,
         defaults={
             "business_unit_id": unit.pk,
-            "items": [],
+            "items": _suggest_order_items(conversation, unit, [source]),
             "total": None,
             "summary": "Solicitação de serviço; associar o item do catálogo e confirmar escopo e preço.",
         },
@@ -291,7 +315,7 @@ def _prepare_product_order(conversation):
         order, created = Order.objects.get_or_create(
             company_id=conversation.company_id, conversation=conversation, source_message=source,
             defaults={
-                "business_unit_id": unit.pk, "items": [], "total": None,
+                "business_unit_id": unit.pk, "items": _suggest_order_items(conversation, unit, [source, *later]), "total": None,
                 "summary": f"Solicitação de compra de {subject}; selecionar item e confirmar condições.",
                 "notes": _customer_order_notes(conversation, source),
             },
@@ -425,11 +449,19 @@ def send_warm_follow_up(conversation_id):
         FollowUpAttempt.objects.filter(pk=attempt.pk).update(status=FollowUpAttempt.Status.FAILED, reason=type(exc).__name__[:160])
         if attempt.outbound_message_id:
             Message.objects.filter(pk=attempt.outbound_message_id).update(status=Message.Status.FAILED)
+            queue_change(
+                company_id=conversation.company_id, kind="message",
+                conversation_id=conversation_id, direction=Message.Direction.OUTBOUND,
+            )
         return "failed"
     sent_at = timezone.now()
     Message.objects.filter(pk=outgoing.pk).update(external_id=external_id, status=Message.Status.SENT, sent_at=sent_at)
     FollowUpAttempt.objects.filter(pk=attempt.pk).update(status=FollowUpAttempt.Status.SENT, external_id=external_id, sent_at=sent_at)
     Conversation.objects.filter(pk=conversation_id, last_message_at__lt=sent_at).update(last_message_at=sent_at)
+    queue_change(
+        company_id=conversation.company_id, kind="message",
+        conversation_id=conversation_id, direction=Message.Direction.OUTBOUND,
+    )
     return "sent"
 
 
@@ -508,12 +540,9 @@ def analyze_conversation(conversation_id):
         conversation.recommended_action = analysis["recommended_action"]
         conversation.analyzed_at = timezone.now()
         should_notify_hot_lead = False
-        if analysis["temperature"] != Conversation.LeadTemperature.HOT:
-            conversation.hot_lead_notified_at = None
-            conversation.hot_lead_notification_message_id = ""
-            conversation.hot_lead_notification_fingerprint = ""
-        elif (
-            previous_temperature != Conversation.LeadTemperature.HOT
+        if (
+            analysis["temperature"] == Conversation.LeadTemperature.HOT
+            and previous_temperature != Conversation.LeadTemperature.HOT
             and not conversation.hot_lead_notification_message_id
             and conversation.company.hot_lead_notifications_enabled
             and conversation.company.hot_lead_notification_phone
@@ -531,9 +560,7 @@ def analyze_conversation(conversation_id):
             update_fields=[
                 "lead_temperature", "purchase_intent_score", "analysis_summary", "buying_signals",
                 "objections", "recommended_action", "analyzed_at", "next_follow_up_at",
-                "follow_up_completed_at", "hot_lead_notified_at",
-                "hot_lead_notification_message_id",
-                "hot_lead_notification_fingerprint",
+                "follow_up_completed_at",
             ]
         )
         if analysis.get("order_requested"):
@@ -586,7 +613,7 @@ def analyze_conversation(conversation_id):
         _prepare_product_order(conversation)
         _refresh_pending_order_notes(conversation, analysis)
         if should_notify_hot_lead:
-            transaction.on_commit(lambda: notify_hot_lead.delay(conversation.pk))
+            transaction.on_commit(lambda: notify_hot_lead.apply_async(args=[conversation.pk], countdown=90))
 
 
 def _pending_order_notification_text(order):
@@ -702,6 +729,16 @@ def notify_hot_lead(conversation_id):
         or not company.hot_lead_notification_phone
         or conversation.hot_lead_notification_message_id
     ):
+        return
+    if conversation.last_message_at:
+        quiet_for = (timezone.now() - conversation.last_message_at).total_seconds()
+        if quiet_for < 90:
+            notify_hot_lead.apply_async(args=[conversation.pk], countdown=max(5, int(90 - quiet_for) + 1))
+            return
+    attempt_id = f"pending:{uuid.uuid4()}"
+    claimed = Conversation.objects.filter(pk=conversation.pk, lead_temperature=Conversation.LeadTemperature.HOT,
+                                          hot_lead_notification_message_id="").update(hot_lead_notification_message_id=attempt_id)
+    if not claimed:
         return
     try:
         details = extract_hot_lead_details(conversation.pk)
