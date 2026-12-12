@@ -10,6 +10,12 @@ Estado em 10/12/2026: **NO-GO para checkout completo**. Código local preparado;
 - Backup: o arquivo pré-publicação de 09/12 continua legível por `pg_restore -l` em contêiner isolado; seu diretório tem modo `0700`. A restauração e o ensaio de `0039`–`0041` foram feitos em cópia isolada em 10/12. Um novo backup recuperável deve ser confirmado imediatamente antes de qualquer publicação.
 - Falta validar compra com Comprador de teste, entrega de webhook, evento duplicado/estorno e efeito no CRM antes de ativar `MERCHANT_PAYMENTS_ALLOW_PRODUCTION=true`. Não houve push, migration no Neon, troca de digest ou cobrança real nesta reavaliação.
 
+## Escopo da publicação solicitada em 12/12/2026
+
+O usuário solicitou publicar a alteração atual para que o administrador da empresa cadastre e valide seu próprio Access Token de produção. A liberação mantém `MERCHANT_CONNECTIONS_ALLOW_PRODUCTION=true` e `MERCHANT_PAYMENTS_ALLOW_PRODUCTION=false`; o CRM deve informar que cobranças reais ainda estão bloqueadas. A compra de teste, o webhook real e o estorno continuam sendo gates para habilitar recebimentos.
+
+O dump pré-publicação é `crm-pre-merchant-registration-20261212-212204.dump` (SHA-256 `5c78ad8e1df1687b37f8ea9ce855cb542f67863c624aea2f06faa5b0dd9c3343`), no diretório privado de backup do Raspberry. A restauração isolada confirmou 48 tabelas. O plano da imagem nova continha somente `0039`–`0041`, que foram aplicadas ao Neon em 12/12/2026. Os candidatos de Compose foram validados com o digest backend `sha256:1b6172fc089c1a300a7a2aad10d8109f682041d10c2b5830f2263936d70c16a3` e frontend `sha256:ac6d91c605b65f60564ef2b963b38aa8d919ad762e55722b2484bafd23e51c84`, ambos ARM64. As cópias anteriores estão em `saas-compose-pre-merchant-registration-20261212.yml` e `front-saas-compose-pre-merchant-registration-20261212.yml`, no mesmo diretório privado. Em caso de falha, restaurar esses Compose e os digests anteriores; manter as migrations aditivas e não restaurar dados de produção sem diagnóstico e autorização específica.
+
 ## Evidências concluídas
 
 - Backend: suíte Django final com PostgreSQL/pgvector e Redis descartáveis passou com 277 testes e 8 avisos. `manage.py check` e `makemigrations --check --dry-run` passaram; não há migration nova.
