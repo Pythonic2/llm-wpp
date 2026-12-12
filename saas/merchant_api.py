@@ -39,12 +39,25 @@ def connection_data(connection):
                               or connection.provider == "mercado_pago" and bool(settings.MERCADO_PAGO_WEBHOOK_SECRET))}
 
 
+def _validate_mercado_environment(identity, environment):
+    tags = identity.get("tags")
+    test_tag = isinstance(tags, list) and "test_user" in tags
+    test_email = str(identity.get("email") or "").lower().endswith("@testuser.com")
+    if environment == "sandbox" and not (test_tag and test_email):
+        raise MerchantProviderError("A credencial não foi identificada como conta de teste do Mercado Pago.", definitive=True)
+    if environment == "production" and (test_tag or test_email):
+        raise MerchantProviderError("Use credenciais de produção no ambiente de produção.", definitive=True)
+
+
 class MerchantConnectionView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def get(self, request, company_id):
         company, _ = _company_for_request(request, company_id, "admin")
-        return Response([connection_data(c) for c in MerchantPaymentConnection.objects.filter(company=company).order_by("provider")])
+        connections = MerchantPaymentConnection.objects.filter(company=company)
+        if not settings.MERCHANT_ASAAS_ENABLED:
+            connections = connections.exclude(provider=MerchantPaymentConnection.Provider.ASAAS)
+        return Response([connection_data(c) for c in connections.order_by("provider")])
 
     def post(self, request, company_id):
         company, _ = _company_for_request(request, company_id, "admin")
@@ -64,6 +77,8 @@ class MerchantConnectionView(APIView):
             return Response({"checkout_logo_asset_id": str(asset.pk) if asset else None})
         if provider not in MerchantPaymentConnection.Provider.values:
             raise ValidationError({"provider": "Provedor inválido."})
+        if provider == MerchantPaymentConnection.Provider.ASAAS and not settings.MERCHANT_ASAAS_ENABLED:
+            raise ValidationError({"provider": "Integração comercial Asaas ainda indisponível."})
         if action == "connect" and provider == "asaas":
             key = str(request.data.get("api_key") or "").strip()
             environment = request.data.get("environment")
@@ -128,6 +143,7 @@ class MerchantConnectionView(APIView):
             )
             try:
                 identity = mercado_request(temporary, "GET", "/users/me")
+                _validate_mercado_environment(identity, environment)
             except MerchantProviderError as exc:
                 raise ValidationError({"detail": str(exc)}) from None
             account_id = str(identity.get("id") or "")
@@ -158,6 +174,7 @@ class MerchantConnectionView(APIView):
                     user = mercado_request(connection, "GET", "/users/me")
                     if str(user.get("id")) != connection.account_id:
                         raise MerchantProviderError("Conta Mercado Pago divergente.")
+                    _validate_mercado_environment(user, connection.environment)
             except MerchantProviderError as exc:
                 connection.state = MerchantPaymentConnection.State.REVIEW
                 connection.save(update_fields=["state", "updated_at"])

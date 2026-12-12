@@ -2,6 +2,15 @@
 
 Estado em 09/12/2026: implementação e testes locais concluídos; publicação **não executada**. Cadastro de contas de produção e geração de cobranças reais têm permissões separadas.
 
+## Reavaliação em 10/12/2026 — NO-GO
+
+- Backend: 275 testes passaram com PostgreSQL/pgvector e Redis descartáveis locais; 8 avisos de transição de `URLField` do Django. Os 12 testes focais de checkout passaram. `manage.py check`, `makemigrations --check --dry-run` e `git diff --check` passaram.
+- Frontend: 69 testes, ESLint e build Vite passaram. O build foi gerado em `/tmp/merchant-frontend-build`.
+- Produção: backend, worker, scheduler, frontend e Redis permanecem ativos com os digests anteriores citados abaixo. O Neon respondeu à consulta de migrations e está em `saas.0038`; `0039`–`0041` ainda não foram aplicadas.
+- Backup: o dump pré-publicação foi restaurado em PostgreSQL temporário no Raspberry Pi, sem rede e sem acesso ao Neon. Após instalar a extensão `vector` no schema `crm`, a restauração terminou sem erro e 48 tabelas foram verificadas. O dump não inclui essa extensão; o procedimento de recuperação precisa criá-la antes do restore. O container temporário foi removido.
+- Bloqueios: não há credenciais de sandbox das contas vendedoras para validar conexão, checkout, webhook, estorno e WhatsApp de ponta a ponta nas duas plataformas. `MERCADO_PAGO_APP_ID`, `MERCADO_PAGO_APP_SECRET` e `MERCADO_PAGO_WEBHOOK_SECRET` não estão configurados no arquivo privado preparado para esta stack; o fluxo OAuth não pode ser validado. Falta também ensaiar `0039`–`0041` sobre uma cópia dos registros anteriores.
+- Decisão: **não publicar** até concluir os gates externos e de migration. Não houve push, migration no Neon, troca de digest, cadastro de credencial de cliente ou cobrança real nesta reavaliação. `MERCHANT_PAYMENTS_ALLOW_PRODUCTION` continua desabilitado.
+
 ## Evidências locais
 
 - Backend: `pytest -q --tb=short` com PostgreSQL e Redis locais após separar conexão e cobrança de produção: 275 testes aprovados, 8 avisos de transição de `URLField` do Django. `pytest -q tests/test_merchant_checkout.py --tb=short`: 12 aprovados.

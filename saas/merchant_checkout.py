@@ -38,6 +38,8 @@ def ensure_checkout(order):
             raise ValidationError({"total": "Total inválido."})
         if order.payment_expires_at and order.payment_expires_at <= timezone.now():
             raise ValidationError({"payment_expires_at": "Cobrança expirada."})
+        if order.payment_provider == MerchantPaymentConnection.Provider.ASAAS and not settings.MERCHANT_ASAAS_ENABLED:
+            raise ValidationError({"payment_provider": "Integração comercial Asaas ainda indisponível."})
         connection = MerchantPaymentConnection.objects.filter(company=order.company, provider=order.payment_provider,
                                                                state=MerchantPaymentConnection.State.CONNECTED).first()
         if connection is None:

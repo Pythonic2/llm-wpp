@@ -14,6 +14,7 @@ from saas.models import (CatalogItem, MediaAsset, MerchantCheckout, MerchantPaym
 from saas.merchant_providers import MerchantProviderError, asaas_request, mercado_request, seal, unseal
 from saas.merchant_providers import create_checkout
 from saas.merchant_checkout import _sale_from_payment, reconcile_payment
+from saas.order_review import prepare_lines
 
 pytestmark = pytest.mark.django_db
 
@@ -24,7 +25,33 @@ def merchant_settings(settings):
     settings.GESTTECH_PUBLIC_URL = "https://example.test"
     settings.MERCHANT_PAYMENTS_ALLOW_PRODUCTION = False
     settings.MERCHANT_CONNECTIONS_ALLOW_PRODUCTION = False
+    settings.MERCHANT_ASAAS_ENABLED = True
     return settings
+
+
+def test_merchant_asaas_is_disabled_without_affecting_existing_records(client, tenant_data, merchant_settings):
+    merchant_settings.MERCHANT_ASAAS_ENABLED = False
+    company = tenant_data["company"]
+    connection = MerchantPaymentConnection.objects.create(company=company, provider="asaas", state="connected")
+    client.force_login(tenant_data["user"])
+    integrations = reverse("merchant-connections", args=[company.pk])
+    assert client.get(integrations).json() == []
+    with patch("saas.merchant_api.asaas_request") as provider:
+        response = client.post(integrations, json.dumps({"provider": "asaas", "action": "test"}), content_type="application/json")
+    assert response.status_code == 400
+    provider.assert_not_called()
+    order, url, lines = reviewed_order(client, tenant_data, merchant_settings)
+    merchant_settings.MERCHANT_ASAAS_ENABLED = False
+    assert client.patch(url, json.dumps({"items": lines, "payment_provider": "asaas", "payment_method": "pix"}), content_type="application/json").status_code == 400
+    order.payment_provider = "asaas"
+    order.payment_method = "pix"
+    order.status = Order.Status.APPROVED
+    order.items, order.subtotal = prepare_lines(order, lines)
+    order.total = order.subtotal
+    order.save(update_fields=["payment_provider", "payment_method", "status", "items", "subtotal", "total"])
+    assert client.post(reverse("merchant-order-checkout", args=[company.pk, order.pk, "link"])).status_code == 400
+    assert MerchantCheckout.objects.filter(order=order).count() == 0
+    assert MerchantPaymentConnection.objects.get(pk=connection.pk).state == "connected"
 
 
 def reviewed_order(client, tenant_data, merchant_settings):
@@ -255,6 +282,8 @@ def test_company_can_connect_own_mercado_production_token_without_exposing_it(cl
         assert client.post(endpoint, json.dumps(payload), content_type="application/json").status_code == 400
         provider.assert_not_called()
         merchant_settings.MERCHANT_CONNECTIONS_ALLOW_PRODUCTION = True
+        provider.return_value = {"id": 123456, "email": "seller@testuser.com", "tags": ["test_user"]}
+        assert client.post(endpoint, json.dumps(payload), content_type="application/json").status_code == 400
         provider.return_value = {"id": 123456, "nickname": "Minha loja"}
         response = client.post(endpoint, json.dumps(payload), content_type="application/json")
     assert response.status_code == 200, response.content
@@ -267,6 +296,24 @@ def test_company_can_connect_own_mercado_production_token_without_exposing_it(cl
     assert webhook_secret not in connection.webhook_token_encrypted
     assert unseal(connection.credentials_encrypted)["access_token"] == token
     assert unseal(connection.webhook_token_encrypted)["token"] == webhook_secret
+
+
+def test_mercado_sandbox_rejects_production_identity_and_revalidation_mismatch(client, tenant_data, merchant_settings):
+    company = tenant_data["company"]
+    client.force_login(tenant_data["user"])
+    endpoint = reverse("merchant-connections", args=[company.pk])
+    payload = {"provider": "mercado_pago", "action": "connect", "environment": "sandbox",
+               "access_token": "APP_USR-" + "s" * 32, "webhook_secret": "signature-" + "s" * 32}
+    with patch("saas.merchant_api.mercado_request", return_value={"id": 123, "email": "seller@example.com", "tags": []}):
+        assert client.post(endpoint, json.dumps(payload), content_type="application/json").status_code == 400
+    assert not MerchantPaymentConnection.objects.filter(company=company).exists()
+    with patch("saas.merchant_api.mercado_request", return_value={"id": 123, "email": "seller@testuser.com", "tags": ["test_user"]}):
+        assert client.post(endpoint, json.dumps(payload), content_type="application/json").status_code == 200
+    connection = MerchantPaymentConnection.objects.get(company=company, provider="mercado_pago")
+    with patch("saas.merchant_api.mercado_request", return_value={"id": 123, "email": "seller@example.com", "tags": []}):
+        assert client.post(endpoint, json.dumps({"provider": "mercado_pago", "action": "test"}), content_type="application/json").status_code == 400
+    connection.refresh_from_db()
+    assert connection.state == MerchantPaymentConnection.State.REVIEW
 
 
 def test_production_credentials_can_be_validated_without_creating_a_charge(client, tenant_data, merchant_settings):

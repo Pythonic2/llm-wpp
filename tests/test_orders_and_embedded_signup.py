@@ -171,6 +171,7 @@ def test_rejection_notice_uses_customer_language_without_internal_id(send, clien
 @patch("saas.merchant_checkout.send_whatsapp_text")
 def test_order_approval_outside_window_keeps_decision_and_blocks_notice(send, client, tenant_data, settings):
     settings.GESTTECH_PUBLIC_URL = "https://example.test"
+    settings.MERCHANT_ASAAS_ENABLED = True
     order = reviewed_order(tenant_data)
     client.force_login(tenant_data["user"])
     url = reverse("api-order-decision", args=[tenant_data["company"].pk, order.pk, "approve"])
@@ -192,6 +193,7 @@ def test_order_approval_outside_window_keeps_decision_and_blocks_notice(send, cl
 @patch("saas.merchant_checkout.send_whatsapp_text")
 def test_order_notice_definitive_failure_can_be_retried_without_new_message(send, client, tenant_data, settings):
     settings.GESTTECH_PUBLIC_URL = "https://example.test"
+    settings.MERCHANT_ASAAS_ENABLED = True
     Message.objects.create(
         company=tenant_data["company"], conversation=tenant_data["conversation"],
         external_id="wamid.order-retry-inbound", direction=Message.Direction.INBOUND,
@@ -250,6 +252,7 @@ def test_rejected_notice_retry_updates_legacy_text_without_duplicate(send, clien
 @patch("saas.merchant_checkout.send_whatsapp_text", side_effect=httpx.TimeoutException("timeout"))
 def test_order_notice_timeout_is_unknown_and_never_retried_blindly(send, client, tenant_data, settings):
     settings.GESTTECH_PUBLIC_URL = "https://example.test"
+    settings.MERCHANT_ASAAS_ENABLED = True
     Message.objects.create(
         company=tenant_data["company"], conversation=tenant_data["conversation"],
         external_id="wamid.order-timeout-inbound", direction=Message.Direction.INBOUND,

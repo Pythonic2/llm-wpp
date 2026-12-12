@@ -890,6 +890,8 @@ class OrderDetailView(APIView):
                     raise ValidationError({"installments": "Quantidade inválida."}) from None
                 if provider not in {"", "asaas", "mercado_pago"} or method not in {"", "pix", "credit_card"}:
                     raise ValidationError({"payment_method": "Provedor ou forma de pagamento inválidos."})
+                if provider == "asaas" and not settings.MERCHANT_ASAAS_ENABLED:
+                    raise ValidationError({"payment_provider": "Integração comercial Asaas ainda indisponível."})
                 if not 1 <= installments <= 12 or (method != "credit_card" and installments != 1):
                     raise ValidationError({"installments": "Parcelamento inválido para a forma de pagamento."})
                 expiration = order.payment_expires_at
