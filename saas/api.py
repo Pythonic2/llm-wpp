@@ -838,7 +838,7 @@ class OrderListView(APIView):
     def get(self, request, company_id):
         company, _ = _company_for_request(request, company_id)
         queryset = Order.objects.filter(company=company).select_related(
-            "conversation__contact", "approved_by", "merchant_checkout"
+            "conversation__contact", "approved_by", "merchant_checkout__connection"
         ).order_by("-created_at")
         if request.query_params.get("business_unit_id"):
             unit = resolve_unit(company, request.query_params["business_unit_id"], active=False)

@@ -114,14 +114,17 @@ def mercado_oauth(data):
         raise MerchantProviderError("Autorização Mercado Pago não confirmada.") from None
 
 
-def mercado_request(connection, method, path, *, payload=None):
+def mercado_request(connection, method, path, *, payload=None, params=None):
     if (connection.environment == "production" and not settings.MERCHANT_PAYMENTS_ALLOW_PRODUCTION
             and (not settings.MERCHANT_CONNECTIONS_ALLOW_PRODUCTION or (method.upper(), path) != ("GET", "/users/me"))):
         raise MerchantProviderError("Cobranças reais ainda não habilitadas neste ambiente.")
-    if not re.fullmatch(r"/(?:users/me|checkout/preferences(?:/[A-Za-z0-9_-]+)?|v1/payments/[0-9]+)", path):
+    if path == "/v1/payments/search":
+        if method != "GET" or not params or not params.get("external_reference"):
+            raise MerchantProviderError("Consulta de pagamento sem referência.")
+    elif not re.fullmatch(r"/(?:users/me|checkout/preferences(?:/[A-Za-z0-9_-]+)?|v1/payments/[0-9]+)", path):
         raise MerchantProviderError("Operação Mercado Pago não permitida.")
     try:
-        response = httpx.request(method, "https://api.mercadopago.com" + path, json=payload, timeout=12,
+        response = httpx.request(method, "https://api.mercadopago.com" + path, json=payload, params=params, timeout=12,
                                  headers={"Authorization": "Bearer " + mercado_token(connection), "Accept": "application/json"})
         response.raise_for_status()
         data = response.json()
@@ -214,15 +217,19 @@ def create_checkout(checkout):
             items.append({"title": "Frete e acréscimos", "quantity": 1, "currency_id": "BRL", "unit_price": float(extra)})
         if remaining or not items or sum(Decimal(str(item["unit_price"])) for item in items) != order.total:
             raise MerchantProviderError("Itens e total do checkout Mercado Pago divergentes.", definitive=True)
+        callback = f"{settings.GESTTECH_PUBLIC_URL.rstrip('/')}/order/{checkout.public_token}"
         payload = {"items": items, "external_reference": str(checkout.pk),
                    "payment_methods": {"excluded_payment_types": excluded, "installments": order.installments},
+                   "back_urls": {"success": callback, "pending": callback, "failure": callback},
+                   "auto_return": "approved",
                    "notification_url": settings.GESTTECH_PUBLIC_URL.rstrip("/") + "/api/webhooks/merchant/mercado-pago/"}
         if order.payment_expires_at:
             payload.update({"expires": True, "expiration_date_from": timezone.now().isoformat(),
                             "expiration_date_to": order.payment_expires_at.isoformat()})
         response = mercado_request(connection, "POST", "/checkout/preferences", payload=payload)
         reference = str(response.get("id") or "")
-        url = response.get("sandbox_init_point" if connection.environment == "sandbox" else "init_point")
+        # Mercado Pago uses init_point for test seller accounts as well.
+        url = response.get("init_point")
         if not reference or not url or response.get("external_reference") != str(checkout.pk):
             raise MerchantProviderError("Preferência Mercado Pago divergente.")
     return reference, provider_url(url, connection.provider, connection.environment)

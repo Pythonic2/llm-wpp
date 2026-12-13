@@ -75,6 +75,8 @@ def ensure_checkout(order):
 
 def message_text(order, checkout):
     lines = [f"Olá, {order.conversation.contact.name or 'cliente'}! Seu pedido foi conferido e está pronto para pagamento.", "", "Confira os itens:"]
+    if checkout.connection.environment == "sandbox":
+        lines.insert(0, "PEDIDO DE TESTE — sem cobrança real.")
     for item in order.items:
         lines.append(f"• {item['quantity']} × {item['name']} — R$ {item['line_total']}")
     if order.discount_amount:
@@ -256,12 +258,43 @@ def reconcile_asaas_checkout(checkout):
     return True
 
 
+def refresh_mercado_payment(checkout):
+    """Recover a missing notification using only the seller's own API and checkout reference."""
+    connection = checkout.connection
+    if (connection.provider != "mercado_pago" or connection.state != "connected"
+            or connection.company_id != checkout.order.company_id):
+        raise MerchantProviderError("Conta Mercado Pago indisponível para este pedido.")
+    if checkout.payment_id:
+        return reconcile_payment(checkout, checkout.payment_id)
+    result = mercado_request(connection, "GET", "/v1/payments/search", params={
+        "external_reference": str(checkout.pk), "sort": "date_created", "criteria": "desc", "limit": 50,
+    })
+    rows = result.get("results")
+    paging = result.get("paging", {})
+    if (not isinstance(rows, list) or not isinstance(paging, dict)
+            or paging.get("total", len(rows)) != len(rows) or len(rows) > 50):
+        raise MerchantProviderError("Consulta incompleta. Confira os pagamentos no Mercado Pago.")
+    candidates = set()
+    for row in rows:
+        if (not isinstance(row, dict) or str(row.get("collector_id")) != connection.account_id
+                or row.get("external_reference") != str(checkout.pk)):
+            raise MerchantProviderError("O pagamento retornado não corresponde ao pedido.")
+        if row.get("status") in {"approved", "in_mediation", "charged_back", "refunded"}:
+            candidates.add(str(row.get("id") or ""))
+    if not candidates:
+        return False
+    if len(candidates) > 1:
+        raise MerchantProviderError("Vários pagamentos encontrados. Confira o pedido no Mercado Pago.")
+    # Search is only a hint. Verify the individual payment before recording a sale.
+    return reconcile_payment(checkout, candidates.pop())
+
+
 def reconcile_payment(checkout, payment_id):
     connection = checkout.connection
     if connection.provider == MerchantPaymentConnection.Provider.ASAAS:
         return reconcile_asaas_checkout(checkout)
     else:
-        if not payment_id.isdecimal() or len(payment_id) > 30:
+        if not payment_id.isascii() or not payment_id.isdecimal() or len(payment_id) > 30:
             raise MerchantProviderError("Identificador de pagamento inválido.")
         payment = mercado_request(connection, "GET", f"/v1/payments/{payment_id}")
         if str(payment.get("collector_id")) != connection.account_id:
@@ -271,7 +304,8 @@ def reconcile_payment(checkout, payment_id):
         if payment.get("live_mode") is not (connection.environment == "production"):
             MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
             raise MerchantProviderError("Ambiente do pagamento divergente; conciliação manual necessária.")
-        if payment.get("payment_type_id") != ("bank_transfer" if checkout.order.payment_method == "pix" else "credit_card"):
+        if (payment.get("payment_type_id") != ("bank_transfer" if checkout.order.payment_method == "pix" else "credit_card")
+                or checkout.order.payment_method == "pix" and payment.get("payment_method_id") != "pix"):
             MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
             raise MerchantProviderError("Forma de pagamento divergente; conciliação manual necessária.")
         amount = _amount(payment.get("transaction_amount"))
@@ -280,9 +314,16 @@ def reconcile_payment(checkout, payment_id):
         fee = amount - net if 0 <= net <= amount else None
         method = payment["payment_type_id"]
     if (str(payment.get("external_reference")) != str(checkout.pk)
-            or amount != checkout.amount or str(payment.get("id")) != payment_id):
+            or amount != checkout.amount or str(payment.get("id")) != payment_id
+            or payment.get("currency_id") != "BRL"):
         raise MerchantProviderError("Pagamento divergente; conciliação manual necessária.")
     if payment.get("status") == "refunded":
+        if connection.environment == "sandbox":
+            if checkout.payment_id != payment_id or checkout.state not in {MerchantCheckout.State.PAID, MerchantCheckout.State.REFUNDED}:
+                raise MerchantProviderError("Reembolso de teste sem pagamento correspondente.")
+            checkout.state = MerchantCheckout.State.REFUNDED
+            checkout.save(update_fields=["state", "updated_at"])
+            return True
         _refund_payment(checkout, payment_id, amount, method)
         return True
     if payment.get("status") in {"charged_back", "in_mediation"}:
@@ -293,13 +334,16 @@ def reconcile_payment(checkout, payment_id):
     with transaction.atomic():
         checkout = MerchantCheckout.objects.select_for_update().select_related("order__conversation__contact", "connection").get(pk=checkout.pk)
         if checkout.state == MerchantCheckout.State.PAID:
+            if checkout.payment_id != payment_id:
+                raise MerchantProviderError("Outro pagamento para o mesmo pedido; conciliação manual necessária.")
             return True
         if checkout.state != MerchantCheckout.State.READY:
             raise MerchantProviderError("Checkout não está pronto para pagamento.")
         checkout.state, checkout.payment_id, checkout.paid_at = MerchantCheckout.State.PAID, payment_id, timezone.now()
-        _sale_from_payment(checkout, [(payment_id, amount, method, fee)])
+        if connection.environment == "production":
+            _sale_from_payment(checkout, [(payment_id, amount, method, fee)])
         checkout.save(update_fields=["state", "payment_id", "paid_at", "updated_at"])
-    if connection.send_payment_confirmation:
+    if connection.environment == "production" and connection.send_payment_confirmation:
         send_payment_confirmation(checkout)
     return True
 

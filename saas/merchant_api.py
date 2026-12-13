@@ -5,6 +5,7 @@ import hmac
 import json
 import re
 import secrets
+import uuid
 from datetime import timedelta
 from urllib.parse import urlencode
 
@@ -22,7 +23,9 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .api import _company_for_request
-from .merchant_checkout import ensure_checkout, public_url, reconcile_asaas_checkout, reconcile_payment, send_order_checkout
+from .api_serializers import MediaAssetSerializer
+from .merchant_checkout import (ensure_checkout, public_url, reconcile_asaas_checkout, reconcile_payment,
+                                refresh_mercado_payment, send_order_checkout)
 from .merchant_providers import (MerchantProviderError, asaas_request, mercado_oauth, mercado_request,
                                  seal, unseal)
 from .models import CatalogItem, MediaAsset, MerchantCheckout, MerchantPaymentConnection, MerchantWebhookEvent, Message, Order
@@ -224,6 +227,27 @@ class MerchantBrandingView(APIView):
         company, _ = _company_for_request(request, company_id, "admin")
         return Response({"checkout_logo_asset_id": str(company.checkout_logo_asset_id) if company.checkout_logo_asset_id else None})
 
+    def post(self, request, company_id):
+        company, _ = _company_for_request(request, company_id, "admin")
+        upload = request.FILES.get("file")
+        extensions = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
+        if not upload or upload.content_type not in extensions or upload.size > 2 * 1024 * 1024:
+            raise ValidationError({"file": "Envie uma imagem PNG, JPG ou WebP de até 2 MB."})
+        upload.name = "logo." + extensions[upload.content_type]
+        serializer = MediaAssetSerializer(data={
+            "name": "Logotipo do checkout", "description": "Marca exibida no pedido público.",
+            "file": upload, "allow_ai_send": False, "search_text": "Logotipo do checkout",
+        }, context={"company": company})
+        serializer.is_valid(raise_exception=True)
+        # Use the same storage and content checks, without indexing or sending it to the AI.
+        with transaction.atomic():
+            logo = serializer.save()
+            logo.status = MediaAsset.Status.READY
+            logo.save(update_fields=["status"])
+            company.checkout_logo_asset = logo
+            company.save(update_fields=["checkout_logo_asset"])
+        return Response({"checkout_logo_asset_id": str(logo.pk)}, status=201)
+
 
 class MercadoOAuthStartView(APIView):
     permission_classes = (IsAuthenticated,)
@@ -322,8 +346,8 @@ class MerchantOrderActionView(APIView):
             try:
                 if checkout.connection.provider == "asaas" and checkout.provider_reference:
                     reconcile_asaas_checkout(checkout)
-                elif checkout.connection.provider == "mercado_pago" and checkout.payment_id:
-                    reconcile_payment(checkout, checkout.payment_id)
+                elif checkout.connection.provider == "mercado_pago":
+                    refresh_mercado_payment(checkout)
             except MerchantProviderError as exc:
                 raise ValidationError({"detail": str(exc)}) from None
             checkout.refresh_from_db()
@@ -364,6 +388,7 @@ class PublicMerchantCheckoutView(APIView):
                          "surcharge_amount": order.surcharge_amount, "shipping_amount": order.shipping_amount,
                          "total": order.total, "payment_method": order.payment_method,
                          "installments": order.installments, "status": checkout_state,
+                         "environment": checkout.connection.environment,
                          "provider_url": checkout.provider_url if checkout_state == MerchantCheckout.State.READY else ""})
 
 
@@ -447,7 +472,7 @@ def _valid_mp_signature(request, payment_id, secret):
     request_id = request.headers.get("x-request-id", "")
     parts = dict(part.split("=", 1) for part in signature.split(",") if "=" in part)
     timestamp, digest = parts.get("ts", ""), parts.get("v1", "")
-    if not timestamp.isdecimal() or not re.fullmatch(r"[0-9a-f]{64}", digest) or not request_id:
+    if not re.fullmatch(r"[0-9]{10}|[0-9]{13}", timestamp) or not re.fullmatch(r"[0-9a-f]{64}", digest) or not request_id:
         return False
     epoch_seconds = int(timestamp) / 1000 if len(timestamp) == 13 else int(timestamp)
     if abs(timezone.now().timestamp() - epoch_seconds) > 600:
@@ -470,11 +495,12 @@ def merchant_mercado_webhook(request):
     payment_id = str((payload.get("data") or {}).get("id") or "")
     if request.GET.get("data.id") != payment_id:
         return HttpResponse(status=403)
-    if not payment_id.isdecimal():
+    if not re.fullmatch(r"[0-9]{1,30}", payment_id):
         return HttpResponse(status=403)
     if payload.get("type") != "payment":
         return HttpResponse(status=200)
     # The signed event is a hint. Identify seller by a verified provider read, never by payload tenant data.
+    verified_seller = False
     for connection in MerchantPaymentConnection.objects.filter(provider="mercado_pago", state="connected", account_id=str(payload.get("user_id") or "")):
         try:
             secret = (unseal(connection.webhook_token_encrypted).get("token", "")
@@ -489,12 +515,21 @@ def merchant_mercado_webhook(request):
             return HttpResponse(status=503)
         if str(payment.get("collector_id")) != connection.account_id:
             continue
-        checkout = MerchantCheckout.objects.filter(connection=connection, pk=payment.get("external_reference")).first()
-        if checkout:
-            try:
-                reconcile_payment(checkout, payment_id)
-            except MerchantProviderError:
-                return HttpResponse(status=503)
+        verified_seller = True
+        try:
+            checkout_id = uuid.UUID(str(payment.get("external_reference")))
+        except (ValueError, TypeError, AttributeError):
+            # This seller may also receive payments outside the CRM.
+            return HttpResponse(status=200)
+        checkout = MerchantCheckout.objects.filter(connection=connection, pk=checkout_id).first()
+        if checkout is None:
+            # The same seller can connect separate companies. Verify each connection
+            # instead of acknowledging before finding the checkout's actual tenant.
+            continue
+        try:
+            reconcile_payment(checkout, payment_id)
+        except MerchantProviderError:
+            return HttpResponse(status=503)
         MerchantWebhookEvent.objects.get_or_create(connection=connection, event_id=str(payload.get("id") or payment_id)[:160], defaults={"checkout": checkout})
         return HttpResponse(status=200)
-    return HttpResponse(status=403)
+    return HttpResponse(status=200 if verified_seller else 403)

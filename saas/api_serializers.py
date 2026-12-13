@@ -217,6 +217,7 @@ class OrderSerializer(serializers.ModelSerializer):
     customer_phone = serializers.SerializerMethodField()
     approved_by = UserSerializer(read_only=True)
     checkout_state = serializers.SerializerMethodField()
+    checkout_environment = serializers.CharField(source="merchant_checkout.connection.environment", read_only=True, default=None)
     checkout_url = serializers.SerializerMethodField()
 
     class Meta:
@@ -227,7 +228,7 @@ class OrderSerializer(serializers.ModelSerializer):
             "payment_provider", "payment_method", "installments", "payment_expires_at", "commercial_notes",
             "requested_for", "notes", "summary", "approved_by", "decided_at",
             "customer_notice_status", "customer_notice_error", "customer_notice_sent_at", "checkout_state", "checkout_url",
-            "created_at", "updated_at",
+            "checkout_environment", "created_at", "updated_at",
         )
         read_only_fields = fields
 

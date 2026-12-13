@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 from cryptography.fernet import Fernet
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
 from django.utils import timezone
 
@@ -17,6 +18,262 @@ from saas.merchant_checkout import _sale_from_payment, reconcile_payment
 from saas.order_review import prepare_lines
 
 pytestmark = pytest.mark.django_db
+
+
+def signed_mercado_event(client, payment_id="777", *, secret="test-seller-secret", event_id=555):
+    timestamp = str(int(timezone.now().timestamp()))
+    manifest = f"id:{payment_id};request-id:full-flow;ts:{timestamp};"
+    digest = hmac.new(secret.encode(), manifest.encode(), hashlib.sha256).hexdigest()
+    return client.post(reverse("merchant-mercado-webhook") + f"?data.id={payment_id}",
+                       json.dumps({"id": event_id, "type": "payment", "user_id": 123, "data": {"id": payment_id}}),
+                       content_type="application/json", HTTP_X_SIGNATURE=f"ts={timestamp},v1={digest}",
+                       HTTP_X_REQUEST_ID="full-flow")
+
+
+@pytest.fixture
+def mercado_order(client, tenant_data, merchant_settings):
+    merchant_settings.MERCHANT_PAYMENTS_ALLOW_PRODUCTION = True
+    order, url, lines = reviewed_order(client, tenant_data, merchant_settings)
+    assert client.patch(url, json.dumps({"items": lines, "payment_provider": "mercado_pago", "payment_method": "credit_card"}),
+                        content_type="application/json").status_code == 200
+    assert client.post(reverse("api-order-decision", args=[order.company_id, order.pk, "approve"])).status_code == 200
+    order.refresh_from_db()
+    connection = MerchantPaymentConnection.objects.create(
+        company=order.company, provider="mercado_pago", state="connected", account_id="123", environment="production",
+        credentials_encrypted=seal({"access_token": "test-only"}),
+        webhook_token_encrypted=seal({"token": "test-seller-secret"}), webhook_id="manual",
+    )
+    return order, connection
+
+
+def mercado_payment(checkout, **overrides):
+    return {"id": 777, "collector_id": 123, "status": "approved", "live_mode": checkout.connection.environment == "production",
+            "payment_type_id": "credit_card", "payment_method_id": "visa", "currency_id": "BRL",
+            "transaction_amount": 250, "transaction_details": {"net_received_amount": 245},
+            "external_reference": str(checkout.pk), **overrides}
+
+
+@pytest.mark.parametrize("method,payment_type,payment_method", [("credit_card", "credit_card", "visa"), ("pix", "bank_transfer", "pix")])
+def test_mercado_full_order_payment_finance_and_refund(
+    client, mercado_order, method, payment_type, payment_method, django_capture_on_commit_callbacks,
+):
+    order, connection = mercado_order
+    order.payment_method = method
+    order.save(update_fields=["payment_method"])
+    endpoint = reverse("merchant-order-checkout", args=[order.company_id, order.pk, "link"])
+
+    def preference(_connection, verb, path, *, payload):
+        assert _connection == connection and verb == "POST" and path == "/checkout/preferences"
+        assert len(payload["items"]) == 2
+        assert sum(Decimal(str(item["unit_price"])) for item in payload["items"]) == order.total
+        assert payload["notification_url"].endswith("/api/webhooks/merchant/mercado-pago/")
+        return {"id": "preference-full-flow", "external_reference": payload["external_reference"],
+                "init_point": "https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=test",
+                "sandbox_init_point": "https://sandbox.mercadopago.com.br/checkout/v1/redirect?pref_id=test"}
+
+    with patch("saas.merchant_providers.mercado_request", side_effect=preference) as create, \
+         patch("saas.events._publisher"), django_capture_on_commit_callbacks(execute=True):
+        first, second = client.post(endpoint), client.post(endpoint)
+    assert first.status_code == second.status_code == 200
+    assert create.call_count == 1
+    assert first.json()["checkout_url"] == second.json()["checkout_url"]
+    checkout = MerchantCheckout.objects.get(order=order)
+    public_url = reverse("merchant-public-checkout", args=[checkout.public_token])
+    public = client.get(public_url).json()
+    assert len(public["items"]) == 2 and public["status"] == "ready"
+    assert Decimal(public["items"][1]["quantity"]) == 2
+    assert not Sale.objects.filter(order=order).exists()
+    with patch("saas.merchant_checkout.send_whatsapp_text", return_value="test-message") as send:
+        send_url = reverse("merchant-order-checkout", args=[order.company_id, order.pk, "send"])
+        assert client.post(send_url).status_code == client.post(send_url).status_code == 200
+    assert send.call_count == 1
+    assert first.json()["checkout_url"] in send.call_args.args[2]
+
+    payment = mercado_payment(checkout, payment_type_id=payment_type, payment_method_id=payment_method)
+    with patch("saas.merchant_api.mercado_request", return_value=payment), \
+         patch("saas.merchant_checkout.mercado_request", return_value=payment), \
+         patch("saas.events._publisher") as publisher, django_capture_on_commit_callbacks(execute=True):
+        assert signed_mercado_event(client).status_code == 200
+        assert signed_mercado_event(client).status_code == 200
+    assert any(json.loads(call.args[1]) == {"kind": "sale"} for call in publisher.return_value.publish.call_args_list)
+    assert Sale.objects.filter(order=order).count() == 1
+    assert SaleLine.objects.filter(sale__order=order).count() == 2
+    assert SalePayment.objects.get(sale__order=order).amount == order.total
+    assert client.get(public_url).json()["status"] == "paid"
+    assert client.get(public_url).json()["provider_url"] == ""
+    finance_url = reverse("api-finance-dashboard", args=[order.company_id])
+    dashboard = client.get(finance_url).json()
+    assert dashboard["confirmed_sales"] == 1
+    assert dashboard["by_gateway"][0]["label"] == "Mercado Pago"
+    assert dashboard["received_net"] == "250.00"
+    assert dashboard["received_after_known_fees"] == "245.00"
+    assert dashboard["order_payment_conversion"]["paid"] == 1
+    assert dashboard["orders_awaiting_payment"] == 0
+
+    refund = {**payment, "status": "refunded"}
+    with patch("saas.merchant_api.mercado_request", return_value=refund), \
+         patch("saas.merchant_checkout.mercado_request", return_value=refund), \
+         patch("saas.events._publisher"), django_capture_on_commit_callbacks(execute=True):
+        assert signed_mercado_event(client, event_id=556).status_code == 200
+        assert signed_mercado_event(client, event_id=556).status_code == 200
+    assert SalePayment.objects.filter(sale__order=order, kind="refund").count() == 1
+    assert Sale.objects.get(order=order).status == "cancelled"
+    assert client.get(public_url).json()["status"] == "refunded"
+    dashboard = client.get(finance_url).json()
+    assert dashboard["confirmed_sales"] == 0
+    assert dashboard["received_net"] == "0.00"
+    assert dashboard["refunds"] == "250.00"
+
+
+@pytest.mark.parametrize("overrides,expected_status", [
+    ({"status": "pending"}, 200), ({"status": "rejected"}, 200),
+    ({"transaction_amount": 249}, 503), ({"currency_id": "USD"}, 503),
+    ({"external_reference": "outside-crm"}, 200), ({"external_reference": None}, 200),
+    ({"collector_id": 999}, 403), ({"id": 778}, 503),
+])
+def test_mercado_invalid_or_unpaid_event_never_creates_sale(client, mercado_order, overrides, expected_status):
+    order, connection = mercado_order
+    checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total, state="ready")
+    payment = mercado_payment(checkout, **overrides)
+    with patch("saas.merchant_api.mercado_request", return_value=payment), \
+         patch("saas.merchant_checkout.mercado_request", return_value=payment):
+        assert signed_mercado_event(client).status_code == expected_status
+    assert not Sale.objects.filter(order=order).exists()
+    assert not SalePayment.objects.exists()
+
+
+def test_status_searches_by_checkout_and_verifies_individual_payment(client, mercado_order, tenant_data):
+    order, connection = mercado_order
+    checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total, state="ready")
+    url = reverse("merchant-order-checkout", args=[order.company_id, order.pk, "status"])
+    payment = mercado_payment(checkout)
+    with patch("saas.merchant_checkout.mercado_request") as provider:
+        client.force_login(tenant_data["other"])
+        assert client.post(url).status_code == 404
+        provider.assert_not_called()
+        client.force_login(tenant_data["user"])
+        provider.side_effect = [{"results": []}, {"results": [payment]}, {**payment, "transaction_amount": 1},
+                                {"results": [payment]}, payment, payment]
+        assert client.post(url).json()["checkout_state"] == "ready"
+        assert provider.call_args.kwargs["params"]["external_reference"] == str(checkout.pk)
+        assert provider.call_args.args == (connection, "GET", "/v1/payments/search")
+        assert client.post(url).status_code == 400
+        assert not Sale.objects.exists()
+        assert client.post(url).json()["checkout_state"] == "paid"
+        assert client.post(url).json()["checkout_state"] == "paid"
+        provider.assert_called_with(connection, "GET", "/v1/payments/777")
+    assert SalePayment.objects.get(sale__order=order).amount == order.total
+
+
+@pytest.mark.parametrize("extra", [{"collector_id": 456}, {"external_reference": "other"}, {"id": 778}])
+def test_status_rejects_wrong_seller_reference_and_multiple_approvals(client, mercado_order, extra):
+    order, connection = mercado_order
+    checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total, state="ready")
+    url = reverse("merchant-order-checkout", args=[order.company_id, order.pk, "status"])
+    result = {"results": [mercado_payment(checkout), mercado_payment(checkout, **extra)]}
+    with patch("saas.merchant_checkout.mercado_request", return_value=result) as provider:
+        assert client.post(url).status_code == 400
+    assert provider.call_count == 1
+    assert not Sale.objects.exists()
+
+
+def test_sandbox_payments_never_enter_real_finance_or_send_confirmation(client, mercado_order):
+    order, connection = mercado_order
+    connection.environment = "sandbox"
+    connection.send_payment_confirmation = True
+    connection.save()
+    checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total, state="ready")
+    payment = mercado_payment(checkout)
+    assert client.get(reverse("merchant-public-checkout", args=[checkout.public_token])).json()["environment"] == "sandbox"
+    with patch("saas.merchant_checkout.mercado_request", return_value=payment), \
+         patch("saas.merchant_checkout.send_payment_confirmation") as send:
+        assert reconcile_payment(checkout, "777")
+    checkout.refresh_from_db()
+    assert checkout.state == "paid"
+    send.assert_not_called()
+    assert not Sale.objects.exists()
+    finance = client.get(reverse("api-finance-dashboard", args=[order.company_id])).json()
+    assert finance["order_payment_conversion"]["paid"] == 0
+    assert finance["received_net"] == "0.00"
+    with patch("saas.merchant_checkout.mercado_request", return_value={**payment, "status": "refunded"}):
+        assert reconcile_payment(checkout, "777")
+    checkout.refresh_from_db()
+    assert checkout.state == "refunded"
+
+
+def test_checkout_logo_direct_upload_is_scoped_and_does_not_enable_ai(client, mercado_order, tenant_data, tmp_path, settings):
+    import base64
+    settings.MEDIA_ROOT = tmp_path
+    settings.STORAGES = {"default": {"BACKEND": "django.core.files.storage.FileSystemStorage"}}
+    order, connection = mercado_order
+    checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total, state="ready")
+    url = reverse("merchant-branding", args=[order.company_id])
+    logo_url = reverse("merchant-public-logo", args=[checkout.public_token])
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aS6sAAAAASUVORK5CYII=")
+    def upload(data):
+        return client.post(url, {"file": SimpleUploadedFile("marca.png", data, content_type="image/png")})
+    client.force_login(tenant_data["other"])
+    assert upload(png).status_code == 404
+    client.force_login(tenant_data["user"])
+    assert upload(b"<svg/>").status_code == 400
+    assert upload(png + bytes(2 * 1024 * 1024)).status_code == 400
+    assert client.get(logo_url).status_code == 404
+    response = upload(png)
+    assert response.status_code == 201, response.content
+    logo = MediaAsset.objects.get(pk=response.json()["checkout_logo_asset_id"], company=order.company)
+    assert not logo.allow_ai_send and logo.status == "ready" and logo.embedding is None
+    assert b"".join(client.get(logo_url).streaming_content) == png
+    assert client.post(reverse("merchant-connections", args=[order.company_id]),
+                       {"action": "branding", "checkout_logo_asset_id": ""}).status_code == 200
+    assert client.get(logo_url).status_code == 404
+
+
+def test_mercado_second_payment_is_not_silently_ignored(client, mercado_order):
+    order, connection = mercado_order
+    checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total, state="ready")
+    with patch("saas.merchant_checkout.mercado_request", return_value=mercado_payment(checkout)):
+        assert reconcile_payment(checkout, "777")
+    with patch("saas.merchant_checkout.mercado_request", return_value=mercado_payment(checkout, id=778)):
+        with pytest.raises(MerchantProviderError, match="Outro pagamento"):
+            reconcile_payment(checkout, "778")
+    assert SalePayment.objects.filter(sale__order=order).count() == 1
+
+
+def test_mercado_signature_with_huge_timestamp_returns_forbidden(client, mercado_order):
+    response = client.post(reverse("merchant-mercado-webhook") + "?data.id=777",
+                           json.dumps({"type": "payment", "user_id": 123, "data": {"id": "777"}}),
+                           content_type="application/json", HTTP_X_REQUEST_ID="huge-timestamp",
+                           HTTP_X_SIGNATURE=f"ts={'9' * 5000},v1={'a' * 64}")
+    assert response.status_code == 403
+
+
+def test_same_seller_in_two_companies_routes_to_checkout_owner(client, mercado_order, tenant_data):
+    order, connection = mercado_order
+    other_connection = MerchantPaymentConnection.objects.create(
+        company=tenant_data["company_b"], provider="mercado_pago", state="connected", account_id="123",
+        webhook_token_encrypted=seal({"token": "test-seller-secret"}),
+    )
+    checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total, state="ready")
+    payment = mercado_payment(checkout)
+    with patch("saas.merchant_api.MerchantPaymentConnection.objects.filter", return_value=[other_connection, connection]), \
+         patch("saas.merchant_api.mercado_request", return_value=payment), \
+         patch("saas.merchant_checkout.mercado_request", return_value=payment):
+        assert signed_mercado_event(client).status_code == 200
+    assert Sale.objects.get(order=order).company_id == order.company_id
+    assert not Sale.objects.filter(company=tenant_data["company_b"]).exists()
+    assert MerchantWebhookEvent.objects.get(event_id="555").connection_id == connection.pk
+
+
+def test_mercado_bank_transfer_other_than_pix_requires_review(client, mercado_order):
+    order, connection = mercado_order
+    order.payment_method = "pix"
+    order.save(update_fields=["payment_method"])
+    checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total, state="ready")
+    payment = mercado_payment(checkout, payment_type_id="bank_transfer", payment_method_id="other-transfer")
+    with patch("saas.merchant_checkout.mercado_request", return_value=payment):
+        with pytest.raises(MerchantProviderError, match="Forma de pagamento divergente"):
+            reconcile_payment(checkout, "777")
+    assert not Sale.objects.filter(order=order).exists()
 
 
 @pytest.fixture
@@ -203,10 +460,10 @@ def test_mercado_checkout_allocates_order_discount_without_negative_items(client
     connection = MerchantPaymentConnection.objects.create(company=order.company, provider="mercado_pago", state="connected", account_id="123")
     checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total)
     response = {"id": "pref-1", "external_reference": str(checkout.pk),
-                "sandbox_init_point": "https://sandbox.mercadopago.com.br/checkout/v1/redirect?pref_id=pref-1"}
+                "init_point": "https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=pref-1"}
     with patch("saas.merchant_providers.mercado_request", return_value=response) as provider:
         reference, link = create_checkout(checkout)
-    assert reference == "pref-1" and link.startswith("https://sandbox.mercadopago.com.br/")
+    assert reference == "pref-1" and link.startswith("https://www.mercadopago.com.br/")
     items = provider.call_args.kwargs["payload"]["items"]
     assert sum(Decimal(str(item["unit_price"])) for item in items) == Decimal("230.00")
     assert all(item["unit_price"] > 0 for item in items)

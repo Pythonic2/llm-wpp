@@ -14,7 +14,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
 logger = logging.getLogger(__name__)
-EVENT_KINDS = {"order", "message", "conversation", "read"}
+EVENT_KINDS = {"order", "message", "conversation", "read", "sale"}
 STREAM_SECONDS = 300
 
 

@@ -546,6 +546,8 @@ class FinanceDashboardView(APIView):
         unpaid_sales = sum((Decimal(sale_financials(sale)["outstanding"]) for sale in sales), ZERO)
         approved_orders = Order.objects.filter(company=company, status=Order.Status.APPROVED,
                                                 decided_at__gte=start, decided_at__lt=end)
+        approved_orders = approved_orders.exclude(merchant_checkout__connection__provider="mercado_pago",
+                                                  merchant_checkout__connection__environment="sandbox")
         payment_waiting = MerchantCheckout.objects.filter(order__in=approved_orders, state=MerchantCheckout.State.READY)
         if request.query_params.get("business_unit_id"):
             selected_unit = resolve_unit(company, request.query_params["business_unit_id"], active=False)
