@@ -28,8 +28,13 @@ from .merchant_checkout import (ensure_checkout, public_url, reconcile_asaas_che
                                 refresh_mercado_payment, send_order_checkout)
 from .merchant_providers import (MerchantProviderError, asaas_request, mercado_oauth, mercado_request,
                                  seal, unseal)
-from .models import CatalogItem, MediaAsset, MerchantCheckout, MerchantPaymentConnection, MerchantWebhookEvent, Message, Order
+from .models import CatalogItem, CatalogPurchase, MediaAsset, MerchantCheckout, MerchantPaymentConnection, MerchantWebhookEvent, Message, Order
 from .events import queue_change
+
+
+def _connection_in_use(connection):
+    return (MerchantCheckout.objects.filter(connection=connection).exists()
+            or CatalogPurchase.objects.filter(connection=connection).exists())
 
 
 def connection_data(connection):
@@ -97,7 +102,7 @@ class MerchantConnectionView(APIView):
                 raise ValidationError({"detail": str(exc)}) from None
             with transaction.atomic():
                 connection, _ = MerchantPaymentConnection.objects.select_for_update().get_or_create(company=company, provider=provider)
-                if MerchantCheckout.objects.filter(connection=connection).exists():
+                if _connection_in_use(connection):
                     raise ValidationError({"detail": "Conta já usada em pedidos; contate o suporte para reconectar."})
                 if connection.webhook_id:
                     raise ValidationError({"detail": "Desconecte a integração anterior antes de trocar a chave."})
@@ -154,7 +159,7 @@ class MerchantConnectionView(APIView):
                 raise ValidationError({"detail": "Não foi possível identificar a conta Mercado Pago."})
             with transaction.atomic():
                 connection, _ = MerchantPaymentConnection.objects.select_for_update().get_or_create(company=company, provider=provider)
-                if MerchantCheckout.objects.filter(connection=connection).exists():
+                if _connection_in_use(connection):
                     raise ValidationError({"detail": "Conta já usada em pedidos; contate o suporte para reconectar."})
                 connection.environment = environment
                 connection.credentials_encrypted = temporary.credentials_encrypted
@@ -199,24 +204,30 @@ class MerchantConnectionView(APIView):
             connection.send_payment_confirmation = request.data["enabled"] == "true"
             connection.save(update_fields=["send_payment_confirmation", "updated_at"])
         elif action == "disconnect":
-            if MerchantCheckout.objects.filter(connection=connection).exists():
-                raise ValidationError({"detail": "Esta conta já tem cobranças registradas; contate o suporte para desconectar sem perder a conciliação."})
-            if provider == "asaas" and connection.webhook_id:
-                try:
-                    removed = asaas_request(connection, "DELETE", f"/webhooks/{connection.webhook_id}")
-                except MerchantProviderError as exc:
-                    raise ValidationError({"detail": str(exc)}) from None
-                if removed.get("deleted") is not True:
-                    raise ValidationError({"detail": "Não foi possível desativar o webhook Asaas."})
-            connection.credentials_encrypted = ""
-            connection.webhook_token_encrypted = ""
-            connection.webhook_id = ""
-            connection.credentials_hint = ""
-            connection.state = MerchantPaymentConnection.State.DISCONNECTED
-            connection.is_default = False
-            connection.save(update_fields=["credentials_encrypted", "webhook_token_encrypted", "webhook_id", "credentials_hint", "state", "is_default", "updated_at"])
+            return self._disconnect(connection, provider)
         else:
             raise ValidationError({"action": "Ação inválida."})
+        return Response(connection_data(connection))
+
+    @transaction.atomic
+    def _disconnect(self, connection, provider):
+        connection = MerchantPaymentConnection.objects.select_for_update().get(pk=connection.pk)
+        if _connection_in_use(connection):
+            raise ValidationError({"detail": "Esta conta já tem cobranças registradas; contate o suporte para desconectar sem perder a conciliação."})
+        if provider == "asaas" and connection.webhook_id:
+            try:
+                removed = asaas_request(connection, "DELETE", f"/webhooks/{connection.webhook_id}")
+            except MerchantProviderError as exc:
+                raise ValidationError({"detail": str(exc)}) from None
+            if removed.get("deleted") is not True:
+                raise ValidationError({"detail": "Não foi possível desativar o webhook Asaas."})
+        connection.credentials_encrypted = ""
+        connection.webhook_token_encrypted = ""
+        connection.webhook_id = ""
+        connection.credentials_hint = ""
+        connection.state = MerchantPaymentConnection.State.DISCONNECTED
+        connection.is_default = False
+        connection.save(update_fields=["credentials_encrypted", "webhook_token_encrypted", "webhook_id", "credentials_hint", "state", "is_default", "updated_at"])
         return Response(connection_data(connection))
 
 
@@ -292,7 +303,7 @@ class MercadoOAuthCallbackView(APIView):
             raise ValidationError({"detail": "Conexões reais ainda não habilitadas."})
         with transaction.atomic():
             connection, _ = MerchantPaymentConnection.objects.select_for_update().get_or_create(company=company, provider="mercado_pago")
-            if MerchantCheckout.objects.filter(connection=connection).exists():
+            if _connection_in_use(connection):
                 raise ValidationError({"detail": "Conta já usada em pedidos; contate o suporte para reconectar."})
             connection.credentials_encrypted = seal({"access_token": result["access_token"], "refresh_token": result["refresh_token"]})
             connection.credentials_hint = "••••" + result["access_token"][-4:]
@@ -523,6 +534,8 @@ def merchant_mercado_webhook(request):
             return HttpResponse(status=200)
         checkout = MerchantCheckout.objects.filter(connection=connection, pk=checkout_id).first()
         if checkout is None:
+            checkout = CatalogPurchase.objects.filter(connection=connection, pk=checkout_id).first()
+        if checkout is None:
             # The same seller can connect separate companies. Verify each connection
             # instead of acknowledging before finding the checkout's actual tenant.
             continue
@@ -530,6 +543,6 @@ def merchant_mercado_webhook(request):
             reconcile_payment(checkout, payment_id)
         except MerchantProviderError:
             return HttpResponse(status=503)
-        MerchantWebhookEvent.objects.get_or_create(connection=connection, event_id=str(payload.get("id") or payment_id)[:160], defaults={"checkout": checkout})
+        MerchantWebhookEvent.objects.get_or_create(connection=connection, event_id=str(payload.get("id") or payment_id)[:160], defaults={"checkout": checkout if isinstance(checkout, MerchantCheckout) else None})
         return HttpResponse(status=200)
     return HttpResponse(status=200 if verified_seller else 403)

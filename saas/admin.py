@@ -9,6 +9,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from .models import CatalogLink, CatalogPurchase
 from .models import (
     AIUsageEvent,
     BillingCheckout, BillingCustomer, BillingEvent, BusinessUnit, BusinessUnitEvent,
@@ -289,6 +290,11 @@ class BillingAuditAdmin(admin.ModelAdmin):
         if skipped:
             self.message_user(request, f"{skipped} registro(s) com cobrança Asaas aberta não foram excluídos.", messages.WARNING)
         super().delete_queryset(request, queryset.filter(pk__in=allowed))
+
+
+@admin.register(CatalogLink, CatalogPurchase)
+class CatalogAuditAdmin(BillingAuditAdmin):
+    exclude = ("buyer_encrypted", "provider_url")
 
 
 @admin.register(ConversationReadState)

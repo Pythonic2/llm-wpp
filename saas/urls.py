@@ -1,5 +1,7 @@
 from django.urls import path
 from .events import CompanyEventStreamView
+from .public_catalog import (CatalogLinkView, PublicCatalogView, PublicCatalogImageView,
+                             PublicCatalogCheckoutView, PublicPurchaseView)
 from .api import (
     CompanyDetailView,
     AIPreviewView,
@@ -68,6 +70,12 @@ from .merchant_api import (MerchantConnectionView, MerchantBrandingView, Mercado
                            merchant_asaas_webhook, merchant_mercado_webhook)
 
 urlpatterns = [
+    path("v1/companies/<uuid:company_id>/catalog/links/", CatalogLinkView.as_view(), name="catalog-links"),
+    path("v1/public/catalogs/<uuid:token>/", PublicCatalogView.as_view(), name="public-catalog"),
+    path("v1/public/catalogs/<uuid:token>/items/<uuid:item_id>/image/", PublicCatalogImageView.as_view(), name="catalog-image"),
+    path("v1/public/catalogs/<uuid:token>/logo/", PublicCatalogImageView.as_view(), name="catalog-logo"),
+    path("v1/public/catalogs/<uuid:token>/checkout/", PublicCatalogCheckoutView.as_view(), name="catalog-checkout"),
+    path("v1/public/purchases/<uuid:token>/", PublicPurchaseView.as_view(), name="catalog-purchase"),
     path("v1/public/orders/<uuid:token>/", PublicMerchantCheckoutView.as_view(), name="merchant-public-checkout"),
     path("v1/public/orders/<uuid:token>/items/<uuid:item_id>/image/", PublicMerchantItemImageView.as_view(), name="merchant-public-item-image"),
     path("v1/public/orders/<uuid:token>/logo/", PublicMerchantLogoView.as_view(), name="merchant-public-logo"),

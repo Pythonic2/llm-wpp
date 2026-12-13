@@ -200,8 +200,6 @@ def create_checkout(checkout):
         host = "sandbox.asaas.com" if connection.environment == "sandbox" else "asaas.com"
         url = f"https://{host}/checkoutSession/show?id={reference}"
     else:
-        excluded = ([{"id": "credit_card"}, {"id": "debit_card"}, {"id": "ticket"}] if order.payment_method == "pix"
-                    else [{"id": "bank_transfer"}, {"id": "debit_card"}, {"id": "ticket"}])
         remaining = order.discount_amount
         items = []
         for row in order.items:
@@ -217,19 +215,30 @@ def create_checkout(checkout):
             items.append({"title": "Frete e acréscimos", "quantity": 1, "currency_id": "BRL", "unit_price": float(extra)})
         if remaining or not items or sum(Decimal(str(item["unit_price"])) for item in items) != order.total:
             raise MerchantProviderError("Itens e total do checkout Mercado Pago divergentes.", definitive=True)
-        callback = f"{settings.GESTTECH_PUBLIC_URL.rstrip('/')}/order/{checkout.public_token}"
-        payload = {"items": items, "external_reference": str(checkout.pk),
-                   "payment_methods": {"excluded_payment_types": excluded, "installments": order.installments},
-                   "back_urls": {"success": callback, "pending": callback, "failure": callback},
-                   "auto_return": "approved",
-                   "notification_url": settings.GESTTECH_PUBLIC_URL.rstrip("/") + "/api/webhooks/merchant/mercado-pago/"}
-        if order.payment_expires_at:
-            payload.update({"expires": True, "expiration_date_from": timezone.now().isoformat(),
-                            "expiration_date_to": order.payment_expires_at.isoformat()})
-        response = mercado_request(connection, "POST", "/checkout/preferences", payload=payload)
-        reference = str(response.get("id") or "")
-        # Mercado Pago uses init_point for test seller accounts as well.
-        url = response.get("init_point")
-        if not reference or not url or response.get("external_reference") != str(checkout.pk):
-            raise MerchantProviderError("Preferência Mercado Pago divergente.")
+        return create_mercado_preference(checkout, items, order.payment_method, order.installments,
+                                          order.payment_expires_at, "order")
+    return reference, provider_url(url, connection.provider, connection.environment)
+
+
+def create_mercado_preference(checkout, items, method, installments, expires_at, return_route):
+    connection = checkout.connection
+    if connection.provider != "mercado_pago" or connection.state != "connected":
+        raise MerchantProviderError("Conta Mercado Pago indisponível.")
+    excluded = ([{"id": "credit_card"}, {"id": "debit_card"}, {"id": "ticket"}] if method == "pix"
+                else [{"id": "bank_transfer"}, {"id": "debit_card"}, {"id": "ticket"}])
+    callback = f"{settings.GESTTECH_PUBLIC_URL.rstrip('/')}/{return_route}/{checkout.public_token}"
+    payload = {"items": items, "external_reference": str(checkout.pk),
+               "payment_methods": {"excluded_payment_types": excluded, "installments": installments},
+               "back_urls": {"success": callback, "pending": callback, "failure": callback},
+               "auto_return": "approved",
+               "notification_url": settings.GESTTECH_PUBLIC_URL.rstrip("/") + "/api/webhooks/merchant/mercado-pago/"}
+    if expires_at:
+        payload.update({"expires": True, "expiration_date_from": timezone.now().isoformat(),
+                        "expiration_date_to": expires_at.isoformat()})
+    response = mercado_request(connection, "POST", "/checkout/preferences", payload=payload)
+    reference = str(response.get("id") or "")
+    # Mercado Pago uses init_point for test seller accounts as well.
+    url = response.get("init_point")
+    if not reference or not url or response.get("external_reference") != str(checkout.pk):
+        raise MerchantProviderError("Preferência Mercado Pago divergente.")
     return reference, provider_url(url, connection.provider, connection.environment)

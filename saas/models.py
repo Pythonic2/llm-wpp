@@ -754,6 +754,42 @@ class CatalogItem(models.Model):
             raise ValidationError("Unidade pertence a outra empresa.")
 
 
+class CatalogLink(models.Model):
+    """Only an explicit share creates a public capability. Deleting it revokes the link."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey(Company, on_delete=models.CASCADE)
+    item = models.ForeignKey(CatalogItem, null=True, blank=True, on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["company"], condition=models.Q(item__isnull=True), name="one_full_catalog_link"),
+            models.UniqueConstraint(fields=["company", "item"], name="one_item_catalog_link"),
+        ]
+
+
+class CatalogPurchase(models.Model):
+    """Checkout without an inbox conversation. Independent from the lifetime of a share link."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    public_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    connection = models.ForeignKey(MerchantPaymentConnection, on_delete=models.RESTRICT)
+    business_unit = models.ForeignKey(BusinessUnit, on_delete=models.RESTRICT)
+    request_key = models.CharField(max_length=64, unique=True, editable=False)
+    payload_hash = models.CharField(max_length=64, editable=False)
+    buyer_encrypted = models.TextField(editable=False, blank=True)
+    items = models.JSONField()
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    payment_method = models.CharField(max_length=12)
+    expires_at = models.DateTimeField()
+    state = models.CharField(max_length=12, choices=MerchantCheckout.State.choices, default=MerchantCheckout.State.CREATING)
+    provider_reference = models.CharField(max_length=120, blank=True)
+    provider_url = models.URLField(max_length=1000, blank=True)
+    payment_id = models.CharField(max_length=120, blank=True)
+    paid_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
 class PaymentMethod(models.Model):
     class Kind(models.TextChoices):
         PIX = "pix", "Pix"

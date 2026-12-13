@@ -11,8 +11,8 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from .merchant_providers import MerchantProviderError, _amount, asaas_request, create_checkout, mercado_request
-from .models import (CatalogItem, MerchantCheckout, MerchantPaymentConnection, Message, Order,
+from .merchant_providers import MerchantProviderError, _amount, asaas_request, create_checkout, mercado_request, unseal
+from .models import (CatalogItem, CatalogPurchase, Contact, MerchantCheckout, MerchantPaymentConnection, Message, Order,
                      PaymentMethod, Sale, SaleLine, SalePayment, SaleEvent, Conversation)
 from .order_review import validate_approved_lines
 from .events import queue_change
@@ -179,6 +179,32 @@ def _sale_from_payment(checkout, receipts):
                                     unit_price=Decimal(line["unit_price"]), discount_amount=Decimal(line["discount_amount"]),
                                     line_total=Decimal(line["line_total"]), unit_cost=item.unit_cost if item else None)
         SaleEvent.objects.create(sale=sale, actor=None, kind="merchant_payment_confirmed", details={"provider": checkout.connection.provider})
+    return _record_receipts(checkout, sale, receipts)
+
+
+def _catalog_sale(checkout, receipts):
+    # Called under a checkout row lock. Never bind a guest to an existing WhatsApp identity.
+    company = checkout.connection.company
+    buyer = unseal(checkout.buyer_encrypted)
+    contact = Contact.objects.create(company=company, name=buyer["name"], phone=buyer["phone"])
+    sale = Sale.objects.create(
+        company=company, business_unit=checkout.business_unit, contact=contact, sold_at=checkout.paid_at,
+        subtotal=checkout.amount, total=checkout.amount, attribution=Sale.Attribution.EXTERNAL,
+        attribution_note="Catálogo público", external_source=checkout.connection.provider,
+        external_reference=str(checkout.pk), idempotency_key=f"merchant:{checkout.pk}", payload_hash=checkout.payload_hash,
+    )
+    for line in checkout.items:
+        item = CatalogItem.objects.filter(company=company, business_unit=checkout.business_unit,
+                                          pk=line["catalog_item_id"]).first()
+        SaleLine.objects.create(sale=sale, catalog_item=item, name=line["name"], kind=line["kind"],
+                                category_name=line["category_name"], unit=line["unit"], quantity=line["quantity"],
+                                unit_price=line["unit_price"], line_total=line["line_total"], unit_cost=line["unit_cost"])
+    SaleEvent.objects.create(sale=sale, actor=None, kind="merchant_payment_confirmed",
+                             details={"provider": checkout.connection.provider, "origin": "catalog"})
+    return _record_receipts(checkout, sale, receipts)
+
+
+def _record_receipts(checkout, sale, receipts):
     for payment_id, amount, method, fee in receipts:
         SalePayment.objects.get_or_create(sale=sale, idempotency_key=f"merchant:{payment_id}", defaults={
             "kind": SalePayment.Kind.RECEIPT, "amount": amount, "occurred_at": timezone.now(),
@@ -191,7 +217,8 @@ def _refund_payment(checkout, payment_id, amount, method):
     """Reverse only a receipt previously attributed to this checkout."""
     with transaction.atomic():
         sale = Sale.objects.select_for_update().filter(
-            order=checkout.order, external_source=checkout.connection.provider,
+            company_id=checkout.connection.company_id, external_source=checkout.connection.provider,
+            order_id=None if isinstance(checkout, CatalogPurchase) else checkout.order_id,
             external_reference=str(checkout.pk), status__in=[Sale.Status.CONFIRMED, Sale.Status.CANCELLED],
         ).first()
         if sale is None:
@@ -212,7 +239,7 @@ def _refund_payment(checkout, payment_id, amount, method):
             sale.cancelled_at = timezone.now()
             sale.cancellation_reason = "Reembolso integral confirmado pelo provedor."
             sale.save(update_fields=["status", "cancelled_at", "cancellation_reason", "updated_at"])
-            MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REFUNDED)
+            type(checkout).objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REFUNDED)
 
 
 def reconcile_asaas_checkout(checkout):
@@ -262,7 +289,7 @@ def refresh_mercado_payment(checkout):
     """Recover a missing notification using only the seller's own API and checkout reference."""
     connection = checkout.connection
     if (connection.provider != "mercado_pago" or connection.state != "connected"
-            or connection.company_id != checkout.order.company_id):
+            or connection.company_id != (checkout.business_unit.company_id if isinstance(checkout, CatalogPurchase) else checkout.order.company_id)):
         raise MerchantProviderError("Conta Mercado Pago indisponível para este pedido.")
     if checkout.payment_id:
         return reconcile_payment(checkout, checkout.payment_id)
@@ -291,6 +318,10 @@ def refresh_mercado_payment(checkout):
 
 def reconcile_payment(checkout, payment_id):
     connection = checkout.connection
+    catalog = isinstance(checkout, CatalogPurchase)
+    if catalog and (connection.provider != "mercado_pago" or connection.company_id != checkout.business_unit.company_id):
+        raise MerchantProviderError("Compra sem conta válida.")
+    expected_method = checkout.payment_method if catalog else checkout.order.payment_method
     if connection.provider == MerchantPaymentConnection.Provider.ASAAS:
         return reconcile_asaas_checkout(checkout)
     else:
@@ -302,11 +333,11 @@ def reconcile_payment(checkout, payment_id):
         if payment.get("status") not in {"approved", "refunded", "charged_back", "in_mediation"}:
             return False
         if payment.get("live_mode") is not (connection.environment == "production"):
-            MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
+            type(checkout).objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
             raise MerchantProviderError("Ambiente do pagamento divergente; conciliação manual necessária.")
-        if (payment.get("payment_type_id") != ("bank_transfer" if checkout.order.payment_method == "pix" else "credit_card")
-                or checkout.order.payment_method == "pix" and payment.get("payment_method_id") != "pix"):
-            MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
+        if (payment.get("payment_type_id") != ("bank_transfer" if expected_method == "pix" else "credit_card")
+                or expected_method == "pix" and payment.get("payment_method_id") != "pix"):
+            type(checkout).objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
             raise MerchantProviderError("Forma de pagamento divergente; conciliação manual necessária.")
         amount = _amount(payment.get("transaction_amount"))
         details = payment.get("transaction_details") or {}
@@ -327,12 +358,13 @@ def reconcile_payment(checkout, payment_id):
         _refund_payment(checkout, payment_id, amount, method)
         return True
     if payment.get("status") in {"charged_back", "in_mediation"}:
-        MerchantCheckout.objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
+        type(checkout).objects.filter(pk=checkout.pk).update(state=MerchantCheckout.State.REVIEW)
         raise MerchantProviderError("Pagamento contestado; conciliação manual necessária.")
     if payment.get("status") != "approved":
         return False
     with transaction.atomic():
-        checkout = MerchantCheckout.objects.select_for_update().select_related("order__conversation__contact", "connection").get(pk=checkout.pk)
+        related = "business_unit" if catalog else "order__conversation__contact"
+        checkout = type(checkout).objects.select_for_update(of=("self",)).select_related(related, "connection").get(pk=checkout.pk)
         if checkout.state == MerchantCheckout.State.PAID:
             if checkout.payment_id != payment_id:
                 raise MerchantProviderError("Outro pagamento para o mesmo pedido; conciliação manual necessária.")
@@ -341,9 +373,14 @@ def reconcile_payment(checkout, payment_id):
             raise MerchantProviderError("Checkout não está pronto para pagamento.")
         checkout.state, checkout.payment_id, checkout.paid_at = MerchantCheckout.State.PAID, payment_id, timezone.now()
         if connection.environment == "production":
-            _sale_from_payment(checkout, [(payment_id, amount, method, fee)])
-        checkout.save(update_fields=["state", "payment_id", "paid_at", "updated_at"])
-    if connection.environment == "production" and connection.send_payment_confirmation:
+            record = _catalog_sale if catalog else _sale_from_payment
+            record(checkout, [(payment_id, amount, method, fee)])
+        fields = ["state", "payment_id", "paid_at", "updated_at"]
+        if catalog:
+            checkout.buyer_encrypted = ""
+            fields.append("buyer_encrypted")
+        checkout.save(update_fields=fields)
+    if not catalog and connection.environment == "production" and connection.send_payment_confirmation:
         send_payment_confirmation(checkout)
     return True
 
