@@ -16,3 +16,9 @@ O Neon respondeu SELECT 1 e migrate --check retornou zero. Dump privado crm-pre-
 Em caso de falha, reaplicar os Compose anteriores da stack afetada, verificar login, CSRF, banco e serviços. Backend anterior sha256:1b6172fc089c1a300a7a2aad10d8109f682041d10c2b5830f2263936d70c16a3 e frontend anterior sha256:ac6d91c605b65f60564ef2b963b38aa8d919ad762e55722b2484bafd23e51c84. Preservar dados, nunca reenviar cobranças de resultado incerto. O serviço de eventos estava ausente na verificação inicial.
 
 O cadastro e os ajustes independem de alterar a chave de ativação de cobranças. O teste externo de compra, webhook vinculado e estorno continua sem evidência, e nenhuma conta comercial de produção estava conectada na verificação. Não substituir credenciais ou aceitar saldo sem decisão do usuário.
+
+## Candidatos
+
+Backend 4a31da2, imagem ARM64 sha256:b1bd1c48a23815f1ac4d14bc5585d0445ba9b3dcce5d13b79298ea08a3e0c5ee. Revisão OCI, configuração, Django check e migrate --check validados no Raspberry. A consulta de uma referência aleatória com a credencial de vendedor de teste retornou 200 e zero pagamentos, como esperado.
+
+Frontend 706e4cd. Os 74 testes passaram. Após completar o objeto de pedido de teste para o TypeScript, os cinco testes focais passaram novamente. ESLint, TypeScript e build Vite passaram. Chromium com dados fictícios em 1300 e 390 px confirmou cópia para a área de transferência, configuração fechada e aberta, e ausência de rolagem horizontal.
