@@ -226,7 +226,7 @@ class OrderSerializer(serializers.ModelSerializer):
             "id", "business_unit_id", "conversation", "contact_id", "customer_name", "customer_phone", "status", "items",
             "subtotal", "discount_amount", "surcharge_amount", "shipping_amount", "total",
             "payment_provider", "payment_method", "installments", "payment_expires_at", "commercial_notes",
-            "requested_for", "notes", "summary", "approved_by", "decided_at",
+            "requested_for", "notes", "summary", "request_context", "approved_by", "decided_at",
             "customer_notice_status", "customer_notice_error", "customer_notice_sent_at", "checkout_state", "checkout_url",
             "checkout_environment", "created_at", "updated_at",
         )

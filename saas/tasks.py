@@ -17,9 +17,17 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 from redis.exceptions import LockError
 
-from .models import BusinessUnit, CatalogItem, CoexistenceWebhookBatch, Company, Conversation, FollowUpAttempt, KnowledgeChunk, KnowledgeDocument, MediaAsset, Message, Order
+from .models import CoexistenceWebhookBatch, Company, Conversation, FollowUpAttempt, KnowledgeChunk, KnowledgeDocument, MediaAsset, Message, Order
 from .coexistence import process_app_history
 from .events import queue_change
+from .order_confirmation import (
+    ORDER_MESSAGE_TYPES,
+    PROPOSAL_KEY,
+    confirmation_question,
+    create_confirmed_order,
+    prepare_order_proposal,
+    proposal_question,
+)
 from .services import (
     answer_with_rag,
     analyze_sales_conversation,
@@ -40,312 +48,6 @@ from .services import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def is_explicit_order_request(text):
-    """Require a clear customer action before trusting an AI order suggestion."""
-    normalized = unicodedata.normalize("NFKD", (text or "").casefold())
-    normalized = "".join(char for char in normalized if not unicodedata.combining(char))
-    if re.search(r"\b(?:nao|nunca|jamais)\s+(?:quero|vou|posso|faca|registre|anote|separe)\s+(?:comprar|pedir|encomendar|reservar|fechar|contratar|fazer|pedido)\b", normalized):
-        return False
-    return bool(re.search(
-        r"\b(?:quero|gostaria de|vou|vamos|preciso|pode|podem)\s+"
-        r"(?:mesmo\s+)?(?:comprar|pedir|encomendar|reservar|fechar|contratar|fazer\s+(?:(?:o|um|meu)\s+)?pedido)\b"
-        r"|\b(?:faca|registre|anote|separe)\s+(?:o\s+|meu\s+|um\s+)?pedido\b"
-        r"|(?:^|[.!?]\s*)(?:pedido|encomenda|reserva)\s+de\b"
-        r"|\bsolicitacao\s+de\s+(?:compra|pedido)\s+de\b",
-        normalized,
-    ))
-
-
-def _normalized_catalog_name(value):
-    decomposed = unicodedata.normalize("NFKD", value.casefold())
-    unaccented = "".join(char for char in decomposed if not unicodedata.combining(char))
-    return " ".join(re.split(r"[\W_]+", unaccented)).strip()
-
-
-def _suggest_order_items(conversation, unit, messages):
-    """Suggest catalog matches only from literal customer messages; never set price or review."""
-    normalized = [(message, set(_normalized_catalog_name(message.text).split())) for message in messages if message.text]
-    requested_tokens = set().union(*(tokens for _, tokens in normalized)) if normalized else set()
-    suggestions = []
-    for item in CatalogItem.objects.filter(company_id=conversation.company_id, business_unit=unit, is_active=True):
-        name_tokens = {token for token in _normalized_catalog_name(item.name).split()
-                       if token not in {"de", "da", "do", "com", "para", "e", "o", "a"}}
-        shared = name_tokens & requested_tokens
-        minimum = 1 if len(name_tokens) == 1 else max(2, (2 * len(name_tokens) + 2) // 3)
-        if not name_tokens or len(shared) < minimum:
-            continue
-        evidence = max(normalized, key=lambda pair: len(name_tokens & pair[1]))[0]
-        suggestions.append({"catalog_item_id": str(item.pk), "name": item.name, "kind": item.kind,
-                            "quantity": "1", "unit_price": None, "source": "ai", "reviewed": False,
-                            "confidence": round(len(shared) / len(name_tokens), 2),
-                            "evidence_message_id": evidence.pk, "evidence_text": evidence.text[:1000]})
-    return suggestions[:30]
-
-
-def _catalog_order_items(conversation, source, items):
-    """Accept only unambiguous active catalog items named in the customer's request."""
-    if not isinstance(items, list) or not items:
-        return None
-    unit_filter = {"pk": conversation.business_unit_id} if conversation.business_unit_id else {"is_default": True}
-    unit = BusinessUnit.objects.select_for_update().filter(
-        company_id=conversation.company_id, is_active=True, **unit_filter,
-    ).first()
-    if unit is None:
-        return None
-
-    names = {}
-    for item_id, name in CatalogItem.objects.filter(
-        company_id=conversation.company_id, business_unit_id=unit.pk, is_active=True,
-    ).values_list("pk", "name").iterator(chunk_size=200):
-        names.setdefault(_normalized_catalog_name(name), []).append(item_id)
-
-    source_text = f" {_normalized_catalog_name(source.text)} "
-    selected = []
-    seen = set()
-    for item in items:
-        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-            return None
-        name = _normalized_catalog_name(item["name"])
-        matches = names.get(name, [])
-        if not name or len(matches) != 1 or matches[0] in seen or f" {name} " not in source_text:
-            return None
-        seen.add(matches[0])
-        selected.append((matches[0], name, item))
-
-    locked = {
-        item.pk: item for item in CatalogItem.objects.select_for_update().filter(
-            pk__in=seen, company_id=conversation.company_id,
-            business_unit_id=unit.pk, is_active=True,
-        )
-    }
-    if len(locked) != len(selected):
-        return None
-    canonical = []
-    for item_id, name, proposed in selected:
-        item = locked[item_id]
-        if _normalized_catalog_name(item.name) != name:
-            return None
-        canonical.append({
-            "catalog_item_id": str(item.pk), "name": item.name,
-            "kind": item.kind, "quantity": str(proposed.get("quantity") or "")[:100], "unit_price": None,
-            "evidence_message_id": source.pk, "evidence_text": source.text[:1000],
-            "source": "ai", "reviewed": False,
-        })
-    return unit.pk, canonical
-
-
-def _direct_service_order_unit(conversation, source):
-    """Recognize a direct request for an active service in this business unit."""
-    normalized = _normalized_catalog_name(source.text)
-    if re.search(r"\b(?:nao|nunca|jamais)\b", normalized):
-        return None
-    if not re.match(
-        r"^(?:(?:oi|ola|bom dia|boa tarde|boa noite)\s+)?"
-        r"(?:quero|gostaria de|preciso de|vou|vamos|pode|podem)\b",
-        normalized,
-    ):
-        return None
-    unit_filter = {"pk": conversation.business_unit_id} if conversation.business_unit_id else {"is_default": True}
-    unit = BusinessUnit.objects.select_for_update().filter(
-        company_id=conversation.company_id, is_active=True, **unit_filter,
-    ).first()
-    if unit is None:
-        return None
-    catalog = list(CatalogItem.objects.select_for_update().filter(
-        company_id=conversation.company_id, business_unit_id=unit.pk, is_active=True,
-    ))
-    matches = []
-    for item in catalog:
-        if item.kind != CatalogItem.Kind.SERVICE:
-            continue
-        name_parts = _normalized_catalog_name(item.name).split()
-        if not name_parts:
-            continue
-        head = name_parts[0]
-        if len(head) < 6 or head in {"servico", "atendimento", "produto"}:
-            continue
-        direct_request = re.search(
-            rf"^(?:(?:oi|ola|bom dia|boa tarde|boa noite)\s+)?"
-            rf"(?:quero|gostaria de|preciso de|vou|vamos|pode|podem)\s+"
-            rf"(?:(?:fazer|contratar|agendar|marcar|uma?|a|o|de)\s+){{0,4}}{re.escape(head)}\b",
-            normalized,
-        )
-        if direct_request:
-            matches.append(item)
-    return unit if matches else None
-
-
-def _prepare_direct_service_order(conversation):
-    """Create a reviewable order from the latest unambiguous service request."""
-    source = Message.objects.filter(
-        company_id=conversation.company_id, conversation=conversation,
-        direction=Message.Direction.INBOUND, message_type="text",
-    ).order_by("-created_at", "-pk").first()
-    cutoff = timezone.now() - timedelta(days=1)
-    if source is None or source.created_at < cutoff or (source.sent_at and source.sent_at < cutoff):
-        return None
-    if Order.objects.filter(conversation=conversation, status=Order.Status.PENDING).exists():
-        return None
-    latest_order = Order.objects.filter(conversation=conversation).order_by("-created_at", "-pk").first()
-    if latest_order and (
-        latest_order.decided_at is None
-        or source.created_at <= latest_order.decided_at
-        or (latest_order.source_message_id is not None and source.pk <= latest_order.source_message_id)
-    ):
-        return None
-    unit = _direct_service_order_unit(conversation, source)
-    if unit is None:
-        return None
-    order, created = Order.objects.get_or_create(
-        company_id=conversation.company_id,
-        conversation=conversation,
-        source_message=source,
-        defaults={
-            "business_unit_id": unit.pk,
-            "items": _suggest_order_items(conversation, unit, [source]),
-            "total": None,
-            "summary": "Solicitação de serviço; associar o item do catálogo e confirmar escopo e preço.",
-        },
-    )
-    if created:
-        transaction.on_commit(lambda order_id=order.pk: notify_pending_order.delay(str(order_id)))
-    return order if created else None
-
-
-def _purchase_subject(text):
-    """Identify a stated product without treating a quote as an order."""
-    normalized = _normalized_catalog_name(text or "")
-    if not is_explicit_order_request(text) or re.search(r"\b(?:nao|nunca|jamais)\b", normalized):
-        return ""
-    match = re.match(
-        r"^(?:(?:oi|ola|bom dia|boa tarde|boa noite)\s+)?"
-        r"(?:quero|gostaria de|vou|vamos|preciso|pode|podem)\s+"
-        r"(?:mesmo\s+)?(?:comprar|pedir|encomendar|reservar)\s+"
-        r"(?:(?:mais|outro|outra)\s+)*"
-        r"(?:(?:um|uma|uns|umas|o|a|os|as)\s+)?([a-z0-9]+)",
-        normalized,
-    )
-    subject = match.group(1) if match else ""
-    return subject if len(subject) >= 4 and subject not in {"saber", "preco", "valor", "pedido"} else ""
-
-
-def _customer_order_notes(conversation, source):
-    def line(message):
-        if message.text.strip():
-            return f"• {message.text.strip()[:350]}"
-        label = "Imagem recebida" if message.message_type == "image" else "Arquivo recebido"
-        return f"• {label} na conversa (mensagem {message.pk})"
-
-    messages = Message.objects.filter(
-        company_id=conversation.company_id, conversation=conversation,
-        direction=Message.Direction.INBOUND, message_type__in=["text", "image", "document"],
-        created_at__gte=source.created_at,
-    ).exclude(pk=source.pk).order_by("-created_at", "-pk")[:29]
-    heading = "Informações do cliente:\n"
-    first = line(source)
-    remaining = 2000 - len(heading) - len(first)
-    later = []
-    for message in messages:
-        entry = line(message)
-        if len(entry) + 1 > remaining:
-            break
-        later.append(entry)
-        remaining -= len(entry) + 1
-    return heading + first + ("\n" + "\n".join(reversed(later)) if later else "")
-
-
-def _accepted_commercial_handoff(conversation, source, later):
-    """A short yes counts only when it answers an explicit offer to forward the request."""
-    for message in later:
-        if _normalized_catalog_name(message.text) not in {"sim", "pode encaminhar", "pode sim"}:
-            continue
-        previous = Message.objects.filter(
-            company_id=conversation.company_id, conversation=conversation,
-            pk__gt=source.pk, pk__lt=message.pk,
-        ).order_by("-pk").first()
-        if previous is None or previous.direction != Message.Direction.OUTBOUND:
-            continue
-        offer = _normalized_catalog_name(previous.text)
-        if re.search(r"\bencaminh\w*\b", offer) and re.search(r"\b(?:solicitacao|pedido|equipe|comercial)\b", offer):
-            return True
-    return False
-
-
-def _prepare_product_order(conversation):
-    """Record a multi-message purchase for human review, without guessing its catalog item."""
-    if Order.objects.filter(conversation=conversation, status=Order.Status.PENDING).exists():
-        return None
-    latest_order = Order.objects.filter(conversation=conversation).order_by("-created_at", "-pk").first()
-    cutoff = timezone.now() - timedelta(days=1)
-    inbound = list(Message.objects.filter(
-        company_id=conversation.company_id, conversation=conversation,
-        direction=Message.Direction.INBOUND, message_type="text", created_at__gte=cutoff,
-    ).exclude(text="").order_by("-created_at", "-pk")[:50])
-    for source in inbound:
-        if source.sent_at and source.sent_at < cutoff:
-            continue
-        subject = _purchase_subject(source.text)
-        if not subject:
-            continue
-        if latest_order and (
-            latest_order.decided_at is None or source.created_at <= latest_order.decided_at
-            or (latest_order.source_message_id is not None and source.pk <= latest_order.source_message_id)
-        ):
-            return None
-        later = [
-            message for message in inbound
-            if message.pk > source.pk and (not message.sent_at or message.sent_at >= cutoff)
-        ]
-        if any(re.search(r"\b(?:nao quero|desisti|cancela|cancelar)\b", _normalized_catalog_name(message.text)) for message in later):
-            return None
-        has_detail = any(
-            len(re.findall(r"[a-z]{3,}", _normalized_catalog_name(message.text))) >= 2
-            for message in later
-        )
-        if not has_detail and not _accepted_commercial_handoff(conversation, source, later):
-            return None
-        unit_filter = {"pk": conversation.business_unit_id} if conversation.business_unit_id else {"is_default": True}
-        unit = BusinessUnit.objects.select_for_update().filter(
-            company_id=conversation.company_id, is_active=True, **unit_filter,
-        ).first()
-        if unit is None:
-            return None
-        order, created = Order.objects.get_or_create(
-            company_id=conversation.company_id, conversation=conversation, source_message=source,
-            defaults={
-                "business_unit_id": unit.pk, "items": _suggest_order_items(conversation, unit, [source, *later]), "total": None,
-                "summary": f"Solicitação de compra de {subject}; selecionar item e confirmar condições.",
-                "notes": _customer_order_notes(conversation, source),
-            },
-        )
-        if created:
-            transaction.on_commit(lambda order_id=order.pk: notify_pending_order.delay(str(order_id)))
-        return order if created else None
-    return None
-
-
-def _refresh_pending_order_notes(conversation, analysis):
-    order = Order.objects.filter(
-        company_id=conversation.company_id, conversation=conversation,
-        status=Order.Status.PENDING, source_message__isnull=False,
-    ).select_related("source_message").first()
-    if order and (not order.notes or order.notes.startswith("Informações do cliente:\n")):
-        changes = []
-        notes = _customer_order_notes(conversation, order.source_message)
-        if notes != order.notes:
-            order.notes = notes
-            changes.append("notes")
-        prefix = "Solicitação de compra de "
-        if order.summary.startswith(prefix) and analysis.get("summary"):
-            heading = order.summary.split("\n", 1)[0]
-            summary = f"{heading}\nResumo atualizado: {analysis['summary'][:1500]}"
-            if summary != order.summary:
-                order.summary = summary
-                changes.append("summary")
-        if changes:
-            order.save(update_fields=[*changes, "updated_at"])
 
 
 @shared_task
@@ -526,6 +228,53 @@ def store_inbound_attachment(message_id):
         raise
 
 
+def _customer_order_notes(conversation, source):
+    def line(message):
+        if message.text.strip():
+            return f"• {message.text.strip()[:350]}"
+        label = "Imagem recebida" if message.message_type == "image" else "Arquivo recebido"
+        return f"• {label} na conversa (mensagem {message.pk})"
+
+    messages = Message.objects.filter(
+        company_id=conversation.company_id, conversation=conversation,
+        direction=Message.Direction.INBOUND, message_type__in=["text", "image", "document"],
+        created_at__gte=source.created_at,
+    ).exclude(pk=source.pk).order_by("-created_at", "-pk")[:29]
+    heading = "Informações do cliente:\n"
+    first = line(source)
+    remaining = 2000 - len(heading) - len(first)
+    later = []
+    for message in messages:
+        entry = line(message)
+        if len(entry) + 1 > remaining:
+            break
+        later.append(entry)
+        remaining -= len(entry) + 1
+    return heading + first + ("\n" + "\n".join(reversed(later)) if later else "")
+
+
+def _refresh_legacy_order_notes(conversation, analysis):
+    order = Order.objects.filter(
+        company_id=conversation.company_id, conversation=conversation,
+        status=Order.Status.PENDING, source_message__isnull=False, request_context={},
+    ).select_related("source_message").first()
+    if order and (not order.notes or order.notes.startswith("Informações do cliente:\n")):
+        changes = []
+        notes = _customer_order_notes(conversation, order.source_message)
+        if notes != order.notes:
+            order.notes = notes
+            changes.append("notes")
+        prefix = "Solicitação de compra de "
+        if order.summary.startswith(prefix) and analysis.get("summary"):
+            heading = order.summary.split("\n", 1)[0]
+            summary = f"{heading}\nResumo atualizado: {analysis['summary'][:1500]}"
+            if summary != order.summary:
+                order.summary = summary
+                changes.append("summary")
+        if changes:
+            order.save(update_fields=[*changes, "updated_at"])
+
+
 @shared_task(autoretry_for=(Exception,), retry_backoff=True, max_retries=3)
 def analyze_conversation(conversation_id):
     analysis = analyze_sales_conversation(conversation_id)
@@ -563,55 +312,7 @@ def analyze_conversation(conversation_id):
                 "follow_up_completed_at",
             ]
         )
-        if analysis.get("order_requested"):
-            source_id = analysis.get("order_source_message_id")
-            source = Message.objects.filter(
-                pk=source_id, company=conversation.company, conversation=conversation,
-                direction=Message.Direction.INBOUND, message_type="text",
-            ).first() if type(source_id) is int and source_id > 0 else None
-            order_data = analysis.get("order", {})
-            items = order_data.get("items", []) if isinstance(order_data, dict) else []
-            latest_order = Order.objects.filter(conversation=conversation).order_by("-created_at", "-pk").first()
-            pending_exists = Order.objects.filter(
-                conversation=conversation, status=Order.Status.PENDING,
-            ).exists()
-            is_new_request = not latest_order or (
-                latest_order.status != Order.Status.PENDING
-                and source is not None
-                and (latest_order.source_message_id is None or source.pk > latest_order.source_message_id)
-                and latest_order.decided_at is not None
-                and source.created_at > latest_order.decided_at
-            )
-            if (
-                source is not None and is_explicit_order_request(source.text)
-                and isinstance(items, list) and any(isinstance(item, dict) and str(item.get("name", "")).strip() for item in items)
-                and not pending_exists and is_new_request
-            ):
-                catalog_order = _catalog_order_items(conversation, source, items)
-            else:
-                catalog_order = None
-            if catalog_order is not None:
-                unit_id, canonical_items = catalog_order
-                order, created = Order.objects.get_or_create(
-                    company=conversation.company,
-                    conversation=conversation,
-                    source_message=source,
-                    defaults={
-                        "business_unit_id": unit_id,
-                        "items": canonical_items,
-                        "total": None,
-                        "requested_for": order_data.get("requested_for", ""),
-                        "notes": _customer_order_notes(conversation, source),
-                        "summary": order_data.get("summary", "") or analysis["summary"],
-                    },
-                )
-                if created:
-                    transaction.on_commit(lambda order_id=order.pk: notify_pending_order.delay(str(order_id)))
-            else:
-                logger.info("Sugestão de pedido ignorada por falta de solicitação nova e explícita; conversation_id=%s", conversation.pk)
-        _prepare_direct_service_order(conversation)
-        _prepare_product_order(conversation)
-        _refresh_pending_order_notes(conversation, analysis)
+        _refresh_legacy_order_notes(conversation, analysis)
         if should_notify_hot_lead:
             transaction.on_commit(lambda: notify_hot_lead.apply_async(args=[conversation.pk], countdown=90))
 
@@ -968,7 +669,7 @@ def answer_inbound_message(self, message_id):
 
         incoming.ai_status, incoming.ai_error = Message.AIStatus.PROCESSING, ""
         incoming.save(update_fields=["ai_status", "ai_error"])
-        selected_media = None
+        selected_media = proposal = question = None
         try:
             answer = ""
             if incoming.message_type in {"image", "document"}:
@@ -998,7 +699,13 @@ def answer_inbound_message(self, message_id):
                     incoming.save(update_fields=("transcription", "text", "source_media_id"))
                 except ValueError:
                     answer = "Desculpe, não consegui compreender esse áudio. Pode enviar novamente ou escrever sua mensagem?"
-            if not answer:
+            if not answer and incoming.message_type in ORDER_MESSAGE_TYPES:
+                question = confirmation_question(incoming)
+                if question is None:
+                    proposal = prepare_order_proposal(incoming)
+                    if proposal is not None:
+                        answer = proposal_question(proposal)
+            if not answer and question is None:
                 recent_messages = list(
                     Message.objects.filter(conversation_id=incoming.conversation_id)
                     .exclude(pk=incoming.pk)
@@ -1052,6 +759,21 @@ def answer_inbound_message(self, message_id):
                 incoming.ai_error = ""
                 incoming.save(update_fields=["ai_status", "ai_error"])
                 return
+            incoming.conversation = conversation
+            if proposal and Message.objects.filter(
+                company_id=incoming.company_id, conversation=conversation,
+                direction=Message.Direction.INBOUND, pk__gt=incoming.pk,
+            ).exists():
+                incoming.ai_status = Message.AIStatus.SKIPPED
+                incoming.save(update_fields=["ai_status"])
+                return
+            if question is not None:
+                order = create_confirmed_order(incoming, question.pk)
+                if order:
+                    transaction.on_commit(lambda: notify_pending_order.delay(str(order.pk)), robust=True)
+                    answer = "Seu pedido foi encaminhado para nossa equipe conferir e responder por aqui."
+                else:
+                    answer = "Não consegui encaminhar esse pedido. Pode me informar novamente o que deseja pedir?"
             outgoing, created = Message.objects.get_or_create(
                 response_to=incoming,
                 defaults={
@@ -1062,6 +784,7 @@ def answer_inbound_message(self, message_id):
                     "message_type": "text",
                     "text": answer,
                     "status": Message.Status.PENDING,
+                    "raw_payload": {PROPOSAL_KEY: proposal} if proposal else {},
                 },
             )
         if not created:

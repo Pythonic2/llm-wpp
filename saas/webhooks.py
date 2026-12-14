@@ -79,7 +79,8 @@ def whatsapp_webhook(request):
                 message_status = status_item.get("status")
                 if message_status in {Message.Status.SENT, Message.Status.DELIVERED, Message.Status.READ, Message.Status.FAILED}:
                     message = Message.objects.filter(
-                        company=number.company, external_id=status_item.get("id", "")
+                        company=number.company, conversation__whatsapp_number=number,
+                        external_id=status_item.get("id", ""),
                     ).first()
                     if message is not None:
                         Message.objects.filter(pk=message.pk).update(
@@ -90,7 +91,7 @@ def whatsapp_webhook(request):
                             company_id=number.company_id, kind="message",
                             conversation_id=message.conversation_id, direction=message.direction,
                         )
-                        if (message.idempotency_key.startswith("order-decision:")
+                        if ((message.idempotency_key or "").startswith("order-decision:")
                                 and message_status == Message.Status.FAILED):
                             try:
                                 order_id = uuid.UUID(message.idempotency_key.removeprefix("order-decision:"))

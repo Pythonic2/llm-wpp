@@ -21,7 +21,7 @@ def decimal_value(value, field, *, positive=False):
     return amount
 
 
-def _quantity(value):
+def parse_quantity(value):
     try:
         quantity = Decimal(str(value))
     except (InvalidOperation, TypeError, ValueError):
@@ -37,6 +37,8 @@ def prepare_lines(order, submitted):
     unit_id = order.business_unit_id or order.conversation.business_unit_id
     if not unit_id:
         raise ValidationError({"business_unit_id": "Defina a unidade do pedido."})
+    suggestions = order.request_context.get("suggested_items")
+    suggested_lines = {(row["catalog_item_id"], row["evidence_message_id"]) for row in (suggestions or [])}
     result = []
     subtotal = Decimal("0.00")
     for index, row in enumerate(submitted):
@@ -49,7 +51,7 @@ def prepare_lines(order, submitted):
         item = CatalogItem.objects.filter(pk=item_id, company=order.company, business_unit_id=unit_id, is_active=True).first()
         if not item:
             raise ValidationError({"items": f"Item {index + 1} não está ativo nesta unidade."})
-        quantity = _quantity(row.get("quantity"))
+        quantity = parse_quantity(row.get("quantity"))
         price = decimal_value(row.get("unit_price"), "unit_price")
         discount = decimal_value(row.get("discount_amount", "0"), "discount_amount")
         surcharge = decimal_value(row.get("surcharge_amount", "0"), "surcharge_amount")
@@ -72,13 +74,14 @@ def prepare_lines(order, submitted):
             raise ValidationError({"evidence_message_id": "Sugestão da IA precisa de evidência real."})
         if row.get("reviewed") is not True:
             raise ValidationError({"items": f"Confira o item {index + 1} antes de salvar."})
+        from_ai = (str(item.pk), evidence_id) in suggested_lines if suggestions is not None else bool(evidence_id)
         result.append({
             "catalog_item_id": str(item.pk), "kind": item.kind, "name": item.name,
             "description": item.description[:1000], "unit": item.unit,
             "quantity": str(quantity), "unit_price": str(price),
             "discount_amount": str(discount), "surcharge_amount": str(surcharge),
             "line_total": str(line_total), "evidence_message_id": evidence_id,
-            "evidence_text": evidence, "source": "ai" if evidence_id else "human",
+            "evidence_text": evidence, "source": "ai" if from_ai else "human",
             "reviewed": True,
         })
         subtotal += line_total

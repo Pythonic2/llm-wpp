@@ -19,6 +19,34 @@ def test_webhook_rejects_bad_signature(client, settings):
     settings.WHATSAPP_APP_SECRET = "secret"
     assert client.post(reverse("whatsapp-webhook"), data=b"{}", content_type="application/json", HTTP_X_HUB_SIGNATURE_256="bad").status_code == 403
 
+
+def test_failed_status_preserves_proposal_on_automatic_reply(client, settings, tenant_data):
+    settings.WHATSAPP_APP_SECRET = "secret"
+    original = Message.objects.create(
+        company=tenant_data["company"], conversation=tenant_data["conversation"],
+        external_id="wamid.order-intent", direction=Message.Direction.INBOUND,
+    )
+    prompt = Message.objects.create(
+        company=original.company, conversation=original.conversation,
+        external_id="wamid.order-question", direction=Message.Direction.OUTBOUND,
+        response_to=original, status=Message.Status.SENT,
+        raw_payload={"order_proposal": {"source_message_id": original.pk}},
+    )
+    data = payload()
+    value = data["entry"][0]["changes"][0]["value"]
+    value.pop("messages")
+    value["statuses"] = [{"id": prompt.external_id, "status": Message.Status.FAILED}]
+    body = json.dumps(data).encode()
+    response = client.post(
+        reverse("whatsapp-webhook"), data=body, content_type="application/json",
+        HTTP_X_HUB_SIGNATURE_256=signature("secret", body),
+    )
+    assert response.status_code == 200
+    prompt.refresh_from_db()
+    assert prompt.status == Message.Status.FAILED
+    assert prompt.raw_payload["order_proposal"]["source_message_id"] == original.pk
+
+
 @patch("saas.webhooks.analyze_conversation.delay")
 @patch("saas.webhooks.answer_inbound_message.delay")
 def test_webhook_is_idempotent(delay, analyze, client, settings, tenant_data, django_capture_on_commit_callbacks):

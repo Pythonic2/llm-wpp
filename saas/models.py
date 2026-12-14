@@ -306,6 +306,7 @@ class Order(models.Model):
     requested_for = models.CharField(max_length=200, blank=True)
     notes = models.TextField(blank=True)
     summary = models.TextField(blank=True)
+    request_context = models.JSONField(default=dict, db_default={}, blank=True, editable=False)
     source_message = models.ForeignKey(
         "Message", null=True, blank=True, on_delete=models.SET_NULL, related_name="created_orders"
     )
