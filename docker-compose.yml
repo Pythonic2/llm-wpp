@@ -14,8 +14,6 @@ services:
     image: "ghcr.io/pythonic2/llm-wpp@sha256:d2b76fb71a84971876388dddfd5cf3e98ee6fb8156fc18f8efe49e309464a625"
     pull_policy: always
     restart: unless-stopped
-    env_file:
-      - /home/pi/gesttech-secrets/merchant-payments.env
     environment: &backend_environment
       DB_NAME: ${DB_NAME:?Defina DB_NAME no Portainer}
       DB_USER: ${DB_USER:?Defina DB_USER no Portainer}
@@ -80,6 +78,17 @@ services:
       EMAIL_HOST_USER: ${EMAIL_HOST_USER:-}
       EMAIL_HOST_PASSWORD: ${EMAIL_HOST_PASSWORD:-}
       EMAIL_USE_TLS: ${EMAIL_USE_TLS:-false}
+      MERCHANT_CREDENTIAL_ENCRYPTION_KEY: ${MERCHANT_CREDENTIAL_ENCRYPTION_KEY:-}
+      MERCHANT_CONNECTIONS_ALLOW_PRODUCTION: ${MERCHANT_CONNECTIONS_ALLOW_PRODUCTION:-false}
+      MERCHANT_PAYMENTS_ALLOW_PRODUCTION: ${MERCHANT_PAYMENTS_ALLOW_PRODUCTION:-false}
+      MERCHANT_ASAAS_ENABLED: ${MERCHANT_ASAAS_ENABLED:-false}
+      MERCADO_PAGO_APP_ID: ${MERCADO_PAGO_APP_ID:-}
+      MERCADO_PAGO_APP_SECRET: ${MERCADO_PAGO_APP_SECRET:-}
+      MERCADO_PAGO_WEBHOOK_SECRET: ${MERCADO_PAGO_WEBHOOK_SECRET:-}
+      ASAAS_API_KEY: ${ASAAS_API_KEY:-}
+      ASAAS_WEBHOOK_AUTH_TOKEN: ${ASAAS_WEBHOOK_AUTH_TOKEN:-}
+      ASAAS_BASE_URL: ${ASAAS_BASE_URL:-https://api-sandbox.asaas.com/v3}
+      ASAAS_ALLOW_PRODUCTION: ${ASAAS_ALLOW_PRODUCTION:-false}
     ports:
       - "8123:8123"
     volumes:
@@ -101,8 +110,6 @@ services:
     pull_policy: always
     command: .venv/bin/celery -A gesttech worker -l info --concurrency=${CELERY_CONCURRENCY:-2}
     restart: unless-stopped
-    env_file:
-      - /home/pi/gesttech-secrets/merchant-payments.env
     environment:
       DB_NAME: ${DB_NAME:?Defina DB_NAME no Portainer}
       DB_USER: ${DB_USER:?Defina DB_USER no Portainer}
@@ -197,8 +204,6 @@ services:
     container_name: saas-events
     restart: unless-stopped
     command: .venv/bin/uvicorn gesttech.asgi:application --host 0.0.0.0 --port 8124
-    env_file:
-      - /home/pi/gesttech-secrets/merchant-payments.env
     environment: *backend_environment
     volumes:
       - type: bind
