@@ -48,7 +48,8 @@ def ensure_checkout(order):
             raise ValidationError({"detail": "Cobranças de produção ainda não habilitadas; sua conta pode ser conectada para validação."})
         checkout = MerchantCheckout.objects.select_for_update().filter(order=order).first()
         if checkout:
-            if checkout.connection_id != connection.pk or checkout.amount != order.total:
+            reusable = checkout.state in {MerchantCheckout.State.EXPIRED, MerchantCheckout.State.CANCELLED}
+            if not reusable and (checkout.connection_id != connection.pk or checkout.amount != order.total):
                 raise ValidationError({"detail": "Cobrança divergente; solicite conciliação."})
             if checkout.state == MerchantCheckout.State.READY and (
                 order.payment_expires_at and order.payment_expires_at <= timezone.now()
@@ -56,11 +57,23 @@ def ensure_checkout(order):
             ):
                 checkout.state = MerchantCheckout.State.EXPIRED
                 checkout.save(update_fields=["state", "updated_at"])
-                raise ValidationError({"detail": "Checkout expirado; crie um novo pedido após confirmar com o cliente."})
-            if checkout.state in {MerchantCheckout.State.READY, MerchantCheckout.State.PAID}:
+            if checkout.state in {MerchantCheckout.State.EXPIRED, MerchantCheckout.State.CANCELLED}:
+                checkout.state = MerchantCheckout.State.CREATING
+                checkout.public_token = uuid.uuid4()
+                checkout.provider_reference = ""
+                checkout.provider_url = ""
+                checkout.payment_id = ""
+                checkout.paid_at = None
+                checkout.amount = order.total
+                checkout.connection = connection
+                checkout.save(update_fields=["state", "public_token", "provider_reference", "provider_url",
+                                             "payment_id", "paid_at", "amount", "connection", "updated_at"])
+            elif checkout.state in {MerchantCheckout.State.READY, MerchantCheckout.State.PAID}:
                 return checkout
-            raise ValidationError({"detail": "Criação da cobrança em conciliação; não repita a operação."})
-        checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total)
+            else:
+                raise ValidationError({"detail": "Cobrança em conciliação; verifique o pagamento antes de tentar novamente."})
+        else:
+            checkout = MerchantCheckout.objects.create(order=order, connection=connection, amount=order.total)
     try:
         reference, url = create_checkout(checkout)
     except MerchantProviderError:

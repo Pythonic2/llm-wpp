@@ -52,7 +52,11 @@ def prepare_lines(order, submitted):
         if not item:
             raise ValidationError({"items": f"Item {index + 1} não está ativo nesta unidade."})
         quantity = parse_quantity(row.get("quantity"))
-        price = decimal_value(row.get("unit_price"), "unit_price")
+        catalog_price = item.promotional_price or item.sale_price
+        price_input = row.get("unit_price")
+        if price_input in (None, ""):
+            price_input = catalog_price
+        price = decimal_value(price_input, "unit_price")
         discount = decimal_value(row.get("discount_amount", "0"), "discount_amount")
         surcharge = decimal_value(row.get("surcharge_amount", "0"), "surcharge_amount")
         base = (quantity * price).quantize(Decimal("0.01"))

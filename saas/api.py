@@ -60,6 +60,7 @@ from .models import (
     Membership,
     Message,
     Order,
+    MerchantCheckout,
     OrderStatusEvent,
     EmbeddedSignupAttempt,
     WhatsAppNumber,
@@ -871,8 +872,16 @@ class OrderDetailView(APIView):
                 raise ValidationError({"detail": "Campos não permitidos."})
             with transaction.atomic():
                 order = generics.get_object_or_404(Order.objects.select_for_update().select_related("conversation"), company=company, pk=order_id)
-                if order.status != Order.Status.PENDING:
-                    raise ValidationError({"detail": "Pedido já decidido; crie uma nova revisão antes de alterar valores."})
+                editable_approved = (
+                    order.status == Order.Status.APPROVED
+                    and (
+                        order.payment_expires_at is not None and order.payment_expires_at <= timezone.now()
+                        or hasattr(order, "merchant_checkout")
+                        and order.merchant_checkout.state in {MerchantCheckout.State.EXPIRED, MerchantCheckout.State.CANCELLED}
+                    )
+                )
+                if order.status != Order.Status.PENDING and not editable_approved:
+                    raise ValidationError({"detail": "Pedidos aprovados só podem ser editados após o checkout expirar ou ser cancelado."})
                 lines, subtotal = prepare_lines(order, request.data["items"])
                 discount = decimal_value(request.data.get("discount_amount", order.discount_amount), "discount_amount")
                 surcharge = decimal_value(request.data.get("surcharge_amount", order.surcharge_amount), "surcharge_amount")
@@ -909,6 +918,12 @@ class OrderDetailView(APIView):
                 order.payment_expires_at = expiration
                 order.commercial_notes = str(request.data.get("commercial_notes", order.commercial_notes))[:2000]
                 order.save(update_fields=("items", "subtotal", "discount_amount", "surcharge_amount", "shipping_amount", "total", "payment_provider", "payment_method", "installments", "payment_expires_at", "commercial_notes", "updated_at"))
+                if editable_approved:
+                    MerchantCheckout.objects.filter(order=order).update(
+                        state=MerchantCheckout.State.EXPIRED,
+                        public_token=uuid.uuid4(),
+                        provider_reference="", provider_url="", payment_id="", paid_at=None,
+                    )
             return Response(OrderSerializer(order).data)
         if set(request.data) != {"catalog_item_id"}:
             raise ValidationError({"catalog_item_id": "Selecione um item do catálogo."})
