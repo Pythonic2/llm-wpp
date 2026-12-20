@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from saas.models import CatalogItem, MediaAsset
 from saas.services import (
     download_whatsapp_audio,
     select_media_for_question,
@@ -46,7 +47,8 @@ def test_audio_download_rejects_non_meta_url(get, settings):
 
 @patch("saas.services.gemini_client")
 @patch("saas.services.search_media")
-def test_media_selection_accepts_only_returned_real_id(search, client_factory):
+@pytest.mark.django_db
+def test_media_selection_accepts_only_returned_real_id(search, client_factory, tenant_data):
     asset = SimpleNamespace(
         pk="2dc36c18-156c-44c5-a227-1015f6fa6711",
         name="Foto chopeira 50L",
@@ -60,12 +62,43 @@ def test_media_selection_accepts_only_returned_real_id(search, client_factory):
         text=json.dumps({"media_id": str(asset.pk)}), usage_metadata=None
     )
     client_factory.return_value = client
-    assert select_media_for_question(1, "Tem foto da chopeira de 50 litros?") is asset
+    company_id = tenant_data["company"].pk
+    assert select_media_for_question(company_id, "Tem foto da chopeira de 50 litros?") is asset
 
     client.models.generate_content.return_value = SimpleNamespace(
         text=json.dumps({"media_id": "id-inventado"}), usage_metadata=None
     )
-    assert select_media_for_question(1, "Tem foto da chopeira?") is None
+    assert select_media_for_question(company_id, "Tem foto da chopeira?") is None
+
+
+@patch("saas.services.gemini_client")
+@patch("saas.services.search_media")
+@pytest.mark.django_db
+def test_media_selection_includes_images_linked_to_mentioned_catalog_item(search, client_factory, tenant_data):
+    company = tenant_data["company"]
+    unit = company.business_units.get(is_default=True)
+    item = CatalogItem.objects.create(
+        company=company, business_unit=unit, name="Chopeira 50L", kind=CatalogItem.Kind.PRODUCT,
+    )
+    asset = MediaAsset.objects.create(
+        company=company, business_unit=unit, name="Foto frontal", description="",
+        file="foto-frontal.jpg", file_type=MediaAsset.FileType.IMAGE, mime_type="image/jpeg",
+        size=123, search_text="Foto frontal da Chopeira 50L", embedding=[0.0] * 768,
+        status=MediaAsset.Status.READY,
+    )
+    item.media_assets.add(asset)
+    search.return_value = []
+    client = Mock()
+    client.models.generate_content.return_value = SimpleNamespace(
+        text=json.dumps({"media_id": str(asset.pk)}), usage_metadata=None
+    )
+    client_factory.return_value = client
+
+    selected = select_media_for_question(
+        company.pk, "Pode enviar uma foto da Chopeira 50L?", business_unit_id=unit.pk,
+    )
+
+    assert selected == asset
 
 
 @patch("saas.services.search_media")
