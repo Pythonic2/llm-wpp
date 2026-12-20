@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
-from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.parse import parse_qs, urldefrag, urljoin, urlparse
 
 import httpx
 from django.conf import settings
@@ -37,6 +37,7 @@ IMAGE_MIME_TYPES = {
     "image/gif": (MediaAsset.FileType.IMAGE, ".gif"),
 }
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+VOID_HTML_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 
 
 @dataclass
@@ -48,6 +49,7 @@ class ParsedPage:
     json_ld: list[object] = field(default_factory=list)
     links: list[str] = field(default_factory=list)
     text: list[str] = field(default_factory=list)
+    product_cards: list[dict[str, object]] = field(default_factory=list)
 
     @property
     def readable_text(self) -> str:
@@ -65,10 +67,39 @@ class ProductPageParser(HTMLParser):
         self._in_title = False
         self._skip_text = 0
         self._meta: dict[str, str] = {}
+        self._card: dict[str, object] | None = None
+        self._card_depth = 0
+        self._card_price_depth: int | None = None
+
+    def _finish_card(self):
+        if self._card is not None:
+            if self._card.get("name") or self._card.get("text"):
+                self.page.product_cards.append(self._card)
+        self._card = None
+        self._card_depth = 0
+        self._card_price_depth = None
 
     def handle_starttag(self, tag, attrs):
         values = {str(k).lower(): str(v or "") for k, v in attrs}
         tag = tag.lower()
+        classes = set(values.get("class", "").split())
+        if self._card is None and any(
+            marker in class_name.casefold()
+            for class_name in classes
+            for marker in ("class-card-root", "product-card", "product-item", "product-card-item")
+        ):
+            self._card = {"name": "", "text": [], "images": [], "sale_price": []}
+            self._card_depth = 1
+        elif self._card is not None and tag not in VOID_HTML_TAGS:
+            self._card_depth += 1
+        if self._card is not None:
+            if values.get("alt") and ("card-media" in " ".join(classes) or tag == "img") and not self._card["name"]:
+                self._card["name"] = values["alt"].strip()
+            image_url = values.get("src") or values.get("data-src") or values.get("data-lazy-src")
+            if tag == "img" and image_url:
+                self._card["images"].append(image_url.strip())
+            if any("card-price_sale" in class_name.casefold() for class_name in classes):
+                self._card_price_depth = self._card_depth
         if tag in {"script", "style", "noscript", "svg"}:
             self._skip_text += 1
         if tag == "script" and "ld+json" in values.get("type", "").lower():
@@ -102,6 +133,12 @@ class ProductPageParser(HTMLParser):
             self._script_chunks = []
         if tag in {"script", "style", "noscript", "svg"} and self._skip_text:
             self._skip_text -= 1
+        if self._card is not None and tag not in VOID_HTML_TAGS:
+            self._card_depth -= 1
+            if self._card_price_depth is not None and self._card_depth < self._card_price_depth:
+                self._card_price_depth = None
+            if self._card_depth <= 0:
+                self._finish_card()
 
     def handle_data(self, data):
         value = data.strip()
@@ -111,8 +148,13 @@ class ProductPageParser(HTMLParser):
             self.page.title = value
         elif value and not self._skip_text:
             self.page.text.append(value)
+            if self._card is not None:
+                self._card["text"].append(value)
+                if self._card_price_depth is not None:
+                    self._card["sale_price"].append(value)
 
     def finish(self):
+        self._finish_card()
         self.page.description = self._meta.get("description", "")[:4000]
         self.page.og_image = self._meta.get("og:image", "") or self.page.og_image
         return self.page
@@ -265,9 +307,12 @@ def _get(client: httpx.Client, url: str, *, allow_private=False, max_bytes=2_000
                 if total > max_bytes:
                     raise CommandError(f"Resposta acima do limite de {max_bytes} bytes.")
                 chunks.append(chunk)
+            decoded_headers = dict(response.headers)
+            decoded_headers.pop("content-encoding", None)
+            decoded_headers["content-length"] = str(total)
             bounded_response = httpx.Response(
                 response.status_code,
-                headers=response.headers,
+                headers=decoded_headers,
                 content=b"".join(chunks),
                 request=response.request,
             )
@@ -322,6 +367,48 @@ def _product_from_page(url: str, page: ParsedPage, schema_product: dict | None):
         if not record.review_reason:
             record.review_reason = "Dados de produto incompletos; Gemini precisa conferir a página."
     return record
+
+
+def _card_image_url(page_url: str, raw_url: str) -> str:
+    image_url = urljoin(page_url, raw_url.strip())
+    parsed = urlparse(image_url)
+    if parsed.path.endswith("/_next/image"):
+        original = parse_qs(parsed.query).get("url", [""])[0]
+        if original:
+            return urljoin(page_url, original)
+    return image_url
+
+
+def _product_records_from_cards(url: str, page: ParsedPage) -> list[ProductRecord]:
+    records = []
+    for card in page.product_cards:
+        name = " ".join(str(card.get("name") or "").split())[:200]
+        card_text = " ".join(str(value) for value in (card.get("text") or [])).strip()
+        raw_sale = " ".join(str(value) for value in (card.get("sale_price") or []))
+        price_source = raw_sale or card_text
+        found_prices = {
+            amount for raw in re.findall(r"(?:R\$|BRL)\s*([0-9][0-9.,]*)", price_source, re.IGNORECASE)
+            if (amount := _price_decimal(raw)) is not None
+        }
+        currency = "BRL" if re.search(r"R\$|BRL", price_source, re.IGNORECASE) else ""
+        images = list(dict.fromkeys(
+            _card_image_url(url, str(raw)) for raw in (card.get("images") or []) if str(raw).strip()
+        ))[:8]
+        record = ProductRecord(
+            url=url,
+            name=name,
+            source_text=card_text[:12000],
+            images=images,
+            currency=currency,
+        )
+        if len(found_prices) == 1 and currency == "BRL":
+            record.price = next(iter(found_prices))
+            record.price_mode = CatalogItem.PriceMode.FIXED
+        elif len(found_prices) > 1 or not name or not found_prices or currency != "BRL":
+            record.needs_gemini = True
+            record.review_reason = "Preço ou nome não ficaram claros no card do produto."
+        records.append(record)
+    return records
 
 
 def _gemini_enrich(record: ProductRecord, company_id, image_data=None):
@@ -417,10 +504,11 @@ def _image_mime(data: bytes) -> str:
 
 
 class BaseSiteImporter:
-    def __init__(self, *, delay: float, allow_private: bool, max_image_bytes: int):
+    def __init__(self, *, delay: float, allow_private: bool, max_image_bytes: int, progress_callback=None):
         self.delay = delay
         self.allow_private = allow_private
         self.max_image_bytes = max_image_bytes
+        self.progress_callback = progress_callback
         self.client = httpx.Client(
             timeout=httpx.Timeout(30, connect=10),
             headers={"User-Agent": "GestTechCatalogImporter/1.0 (+public product metadata import)"},
@@ -476,9 +564,14 @@ class BaseSiteImporter:
                 record = _product_from_page(product_url, page, node)
                 identity = record.sku.casefold() or record.name.casefold() or record.url
                 products.setdefault(f"{record.url}|{identity}", record)
-            if not page_products and any(hint in urlparse(final_url).path.lower() for hint in PRODUCT_PATH_HINTS):
-                record = _product_from_page(page.canonical_url or final_url, page, None)
-                products.setdefault(f"{record.url}|{record.name.casefold() or record.url}", record)
+            if not page_products:
+                card_records = _product_records_from_cards(final_url, page)
+                for record in card_records:
+                    identity = record.name.casefold() or record.url
+                    products.setdefault(f"{record.url}|{identity}", record)
+                if not card_records and any(hint in urlparse(final_url).path.lower() for hint in PRODUCT_PATH_HINTS):
+                    record = _product_from_page(page.canonical_url or final_url, page, None)
+                    products.setdefault(f"{record.url}|{record.name.casefold() or record.url}", record)
             if len(products) < max_products:
                 for href in page.links:
                     candidate = urldefrag(urljoin(final_url, href))[0]
@@ -487,6 +580,11 @@ class BaseSiteImporter:
                         queue.append(candidate)
             if self.delay:
                 time.sleep(self.delay)
+            if self.progress_callback:
+                self.progress_callback("collecting", {
+                    "pages_read": len(seen_pages), "products_found": len(products),
+                    "page_limit": max_pages, "product_limit": max_products,
+                })
         return list(products.values())[:max_products], len(seen_pages)
 
     def download_images(self, record: ProductRecord, max_images: int):
@@ -527,6 +625,12 @@ class Command(BaseCommand):
         parser.add_argument("--apply", action="store_true", help="Grava no catálogo. Sem esta opção, apenas mostra uma prévia.")
 
     def handle(self, *args, **options):
+        progress_callback = options.pop("_progress_callback", None)
+
+        def report(phase, **details):
+            if progress_callback:
+                progress_callback(phase, details)
+
         if options["max_pages"] < 1 or options["max_products"] < 1 or options["max_images"] < 0:
             raise CommandError("Os limites devem ser positivos.")
         if options["delay"] < 0:
@@ -540,12 +644,15 @@ class Command(BaseCommand):
             delay=options["delay"],
             allow_private=options["allow_private_network"],
             max_image_bytes=settings.MEDIA_LIBRARY_MAX_BYTES,
+            progress_callback=progress_callback,
         )
         try:
+            report("collecting", pages_read=0, products_found=0, page_limit=options["max_pages"], product_limit=options["max_products"])
             records, page_count = importer.collect(
                 options["url"], max_pages=options["max_pages"], max_products=options["max_products"],
             )
-            for record in records:
+            report("analyzing", products_found=len(records), current=0, total=len(records))
+            for index, record in enumerate(records, start=1):
                 importer.download_images(record, options["max_images"])
                 if record.needs_gemini and not options["no_gemini"]:
                     try:
@@ -554,15 +661,19 @@ class Command(BaseCommand):
                         record.needs_review = True
                         record.review_reason = "Gemini indisponível; revise os dados manualmente."
                         self.stderr.write(f"Gemini não conseguiu analisar: {record.name or 'produto sem nome'}.")
+                report("analyzing", products_found=len(records), current=index, total=len(records))
             imported = updated = skipped = media_count = 0
-            for record in records:
+            report("registering", current=0, total=len(records), imported=0, updated=0, skipped=0, images=0)
+            for index, record in enumerate(records, start=1):
                 if not record.name:
                     skipped += 1
                     self.stderr.write(f"Ignorado: produto sem nome ({record.url}).")
+                    report("registering", current=index, total=len(records), imported=imported, updated=updated, skipped=skipped, images=media_count)
                     continue
                 if record.needs_review and not options["include_needs_review"]:
                     skipped += 1
                     self.stderr.write(f"Revisão manual necessária; ignorado: {record.name} — {record.review_reason}")
+                    report("registering", current=index, total=len(records), imported=imported, updated=updated, skipped=skipped, images=media_count)
                     continue
                 if record.needs_review:
                     record.price = None
@@ -581,6 +692,7 @@ class Command(BaseCommand):
                     if not options["include_needs_review"]:
                         skipped += 1
                         self.stderr.write(f"Preço promocional precisa de revisão; ignorado: {record.name}.")
+                        report("registering", current=index, total=len(records), imported=imported, updated=updated, skipped=skipped, images=media_count)
                         continue
                     record.price = None
                     record.price_mode = CatalogItem.PriceMode.QUOTE
@@ -601,6 +713,7 @@ class Command(BaseCommand):
                 if existing and not options["update_existing"]:
                     skipped += 1
                     self.stdout.write(f"Já existe; mantido sem alteração: {record.name}")
+                    report("registering", current=index, total=len(records), imported=imported, updated=updated, skipped=skipped, images=media_count)
                     continue
 
                 category = None
@@ -669,10 +782,15 @@ class Command(BaseCommand):
                             process_media_asset.delay(asset.pk)
                         except Exception as exc:
                             self.stderr.write(f"Imagem salva, mas embedding não foi enfileirado ({asset.pk}): {exc}")
+                report("registering", current=index, total=len(records), imported=imported, updated=updated, skipped=skipped, images=media_count)
             mode = "Aplicado" if options["apply"] else "Prévia; nada foi gravado. Use --apply para cadastrar."
             self.stdout.write(self.style.SUCCESS(
                 f"{mode} | páginas lidas: {page_count} | produtos encontrados: {len(records)} | "
                 f"novos: {imported} | atualizados: {updated} | ignorados: {skipped} | imagens novas: {media_count}"
             ))
+            return {
+                "pages_read": page_count, "products_found": len(records), "imported": imported,
+                "updated": updated, "skipped": skipped, "images": media_count,
+            }
         finally:
             importer.close()

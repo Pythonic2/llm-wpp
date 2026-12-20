@@ -5,6 +5,7 @@ import mimetypes
 import re
 import unicodedata
 import uuid
+from io import StringIO
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -48,6 +49,33 @@ from .services import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@shared_task(bind=True)
+def import_catalog_site_task(self, company_id, url, business_unit_id=None):
+    from .management.commands.import_catalog_site import Command
+
+    def progress(phase, details):
+        self.update_state(state="PROGRESS", meta={"phase": phase, **details})
+
+    command = Command()
+    command.stdout = StringIO()
+    command.stderr = StringIO()
+    return command.handle(
+        url=url,
+        company_id=company_id,
+        business_unit_id=business_unit_id,
+        max_pages=80,
+        max_products=500,
+        max_images=8,
+        delay=0.4,
+        allow_private_network=False,
+        no_gemini=False,
+        include_needs_review=False,
+        update_existing=False,
+        apply=True,
+        _progress_callback=progress,
+    )
 
 
 @shared_task

@@ -168,7 +168,7 @@ EMAIL_PORT = int(os.getenv("EMAIL_PORT", "25"))
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS")
-REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"] = {"public_signup": "5/hour", "public_checkout_pix": "60/minute", "billing_purchase": "10/hour", "team_invite": "30/hour", "team_invite_accept": "30/hour", "team_staff_create": "20/hour", "login": "30/hour"}
+REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"] = {"public_signup": "5/hour", "public_checkout_pix": "60/minute", "billing_purchase": "10/hour", "team_invite": "30/hour", "team_invite_accept": "30/hour", "team_staff_create": "20/hour", "catalog_import": "5/hour", "catalog_import_status": "120/minute", "login": "30/hour"}
 CELERY_BEAT_SCHEDULE = {
     "scan-warm-follow-ups": {
         "task": "saas.tasks.scan_warm_follow_ups",

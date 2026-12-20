@@ -4,6 +4,7 @@ from .public_catalog import (CatalogLinkView, PublicCatalogView, PublicCatalogIm
                              PublicCatalogCheckoutView, PublicPurchaseView)
 from .api import (
     CompanyDetailView,
+    CatalogImportView,
     AIPreviewView,
     AIUsageSummaryView,
     CompanyListView,
@@ -70,6 +71,8 @@ from .merchant_api import (MerchantConnectionView, MerchantBrandingView, Mercado
                            merchant_asaas_webhook, merchant_mercado_webhook)
 
 urlpatterns = [
+    path("v1/companies/<uuid:company_id>/catalog/imports/", CatalogImportView.as_view(), name="api-catalog-import"),
+    path("v1/companies/<uuid:company_id>/catalog/imports/<uuid:job_id>/", CatalogImportView.as_view(), name="api-catalog-import-status"),
     path("v1/companies/<uuid:company_id>/catalog/links/", CatalogLinkView.as_view(), name="catalog-links"),
     path("v1/public/catalogs/<uuid:token>/", PublicCatalogView.as_view(), name="public-catalog"),
     path("v1/public/catalogs/<uuid:token>/items/<uuid:item_id>/image/", PublicCatalogImageView.as_view(), name="catalog-image"),

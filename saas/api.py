@@ -9,7 +9,9 @@ from zoneinfo import ZoneInfo
 import httpx
 from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.conf import settings
+from django.core.cache import cache
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.management.base import CommandError
 from django.core.validators import validate_email
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Count, F, OuterRef, Q, Subquery, Sum, Value
@@ -71,7 +73,7 @@ from .services import (
     download_whatsapp_attachment, list_static_utility_templates, retrieve_context,
     send_whatsapp_template, send_whatsapp_text,
 )
-from .tasks import analyze_conversation, process_document, process_media_asset, store_inbound_attachment
+from .tasks import analyze_conversation, import_catalog_site_task, process_document, process_media_asset, store_inbound_attachment
 from .meta import (
     MetaConfigurationError, encrypt_access_token, exchange_embedded_signup_code,
     register_cloud_api_number, request_coexistence_sync, subscribe_app_to_waba,
@@ -81,7 +83,6 @@ from .billing import accessible_companies, assert_number_capacity, company_billi
 from .business_units import resolve_unit
 from .order_review import decimal_value, prepare_lines, validate_approved_lines
 from .team_invites import queue_team_invite
-
 User = get_user_model()
 logger = logging.getLogger(__name__)
 
@@ -268,6 +269,56 @@ class CompanyDetailView(APIView):
         data["estimated_tax_percent"] = company.estimated_tax_percent
         data["desired_margin_percent"] = company.desired_margin_percent
         return Response(data)
+
+
+class CatalogImportView(APIView):
+    permission_classes = (IsAuthenticated,)
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = "catalog_import"
+
+    def get_throttles(self):
+        self.throttle_scope = "catalog_import_status" if self.request.method == "GET" else "catalog_import"
+        return super().get_throttles()
+
+    def post(self, request, company_id):
+        company, _ = _company_for_request(request, company_id, "admin")
+        url = request.data.get("url")
+        if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+            raise ValidationError({"url": "Informe um link público válido da loja."})
+        try:
+            from .management.commands.import_catalog_site import _validate_url
+            _validate_url(url.strip())
+        except CommandError as exc:
+            raise ValidationError({"url": str(exc)}) from exc
+
+        unit = resolve_unit(company, request.data.get("business_unit_id"))
+        job_id = str(uuid.uuid4())
+        cache_key = f"catalog-import-company:{job_id}"
+        cache.set(cache_key, str(company.pk), timeout=24 * 60 * 60)
+        try:
+            import_catalog_site_task.apply_async(
+                args=(str(company.pk), url.strip(), str(unit.pk) if unit else None),
+                task_id=job_id,
+            )
+        except Exception:
+            cache.delete(cache_key)
+            logger.exception("Não foi possível iniciar importação do catálogo; company_id=%s", company.pk)
+            return Response({"detail": "Não foi possível iniciar a importação. Tente novamente."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return Response({"job_id": job_id, "status": "PENDING"}, status=status.HTTP_202_ACCEPTED)
+
+    def get(self, request, company_id, job_id):
+        company, _ = _company_for_request(request, company_id, "admin")
+        if cache.get(f"catalog-import-company:{job_id}") != str(company.pk):
+            raise NotFound("Importação não encontrada.")
+        result = import_catalog_site_task.AsyncResult(str(job_id))
+        payload = {"job_id": str(job_id), "status": result.state}
+        if result.state == "PROGRESS" and isinstance(result.info, dict):
+            payload.update(result.info)
+        elif result.state == "SUCCESS" and isinstance(result.result, dict):
+            payload.update(result.result)
+        elif result.state == "FAILURE":
+            payload["message"] = "A importação falhou. Tente outro link ou cadastre os itens manualmente."
+        return Response(payload)
 
 
 class AIPreviewView(APIView):
@@ -1743,6 +1794,8 @@ class MediaAssetListView(APIView):
     def get(self, request, company_id):
         company, _ = _company_for_request(request, company_id)
         queryset = MediaAsset.objects.filter(company=company).select_related("category")
+        if request.query_params.get("exclude_catalog_items", "").lower() in {"1", "true", "yes"}:
+            queryset = queryset.exclude(catalog_items__company=company).distinct()
         if request.query_params.get("business_unit_id"):
             unit = resolve_unit(company, request.query_params["business_unit_id"], active=False)
             queryset = queryset.filter(business_unit=unit)
