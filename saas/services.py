@@ -292,7 +292,22 @@ def select_media_for_question(company_id, question, conversation_context="", bus
     )
     if not explicit_media_pattern.search(normalized_question):
         return None
-    candidates = search_media(company_id, selection_query, business_unit_id=business_unit_id)
+    linked_item_ids = [
+        item.pk for item in CatalogItem.objects.filter(
+            company_id=company_id, business_unit_id=business_unit_id, is_active=True,
+        ).only("id", "name")
+        if len(normalize(item.name)) >= 3 and normalize(item.name) in normalize(selection_query)
+    ]
+    linked_candidates = list(
+        authorized_media(company_id, business_unit_id)
+        .filter(catalog_items__in=linked_item_ids)
+        .distinct()
+        .order_by("name", "pk")[:10]
+    ) if linked_item_ids else []
+    semantic_candidates = search_media(company_id, selection_query, business_unit_id=business_unit_id)
+    linked_ids = {item.pk for item in linked_candidates}
+    candidates = linked_candidates + [item for item in semantic_candidates if item.pk not in linked_ids]
+    candidates = candidates[:10]
     if not candidates:
         return None
     candidate_data = [
