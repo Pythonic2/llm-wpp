@@ -99,6 +99,20 @@ Public Access Prevention habilitado e a conta da aplicação precisa apenas das
 permissões de leitura, criação e exclusão de objetos. Downloads do CRM passam por
 endpoint autenticado e não expõem o caminho interno no JSON.
 
+## Importar produtos de um site
+
+O comando `import_catalog_site` percorre uma página inicial/categoria e páginas de produto do mesmo domínio. Ele usa `httpx` para ler HTML e prioriza dados estruturados schema.org (`Product`/`Offer`), que costumam trazer nome, SKU, preço e imagens sem executar JavaScript. O Gemini entra quando nome, preço ou moeda estão ausentes ou ambíguos; valores incertos não são cadastrados como preço confirmado. Imagens públicas JPEG, PNG, WebP e GIF são copiadas para a biblioteca privada de mídias e associadas ao item.
+
+Primeiro rode a prévia; ela não grava itens, mas pode chamar o Gemini e baixar imagens para análise:
+
+```bash
+uv run python manage.py import_catalog_site \
+  --url 'https://loja.example.com/categoria/produtos' \
+  --company-id 'UUID-DA-EMPRESA'
+```
+
+Depois de revisar a saída, acrescente `--apply` para cadastrar. Use `--business-unit-id` para outra unidade, `--update-existing` para atualizar itens com SKU ou nome igual, e `--include-needs-review` somente se quiser importar itens incertos como “sob orçamento”. O comando limita páginas, imagens e tamanho de download, respeita o domínio da página inicial e bloqueia endereços privados por padrão. Para uma loja que só renderiza os produtos no navegador, um adaptador Playwright pode ser acrescentado após verificar a URL; não é dependência do importador padrão.
+
 ## Testes
 
 Os testes de integração usam PostgreSQL/pgvector e mocks para Gemini e WhatsApp. A aplicação lê exclusivamente `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, `DB_SCHEMA`, `DB_SSLMODE`, `DB_CHANNEL_BINDING`, `DB_CONNECT_TIMEOUT` e `DB_CONN_MAX_AGE`; não existe fallback para banco local nem `DATABASE_URL`. O entrypoint cria o schema configurado antes das migrações. No Neon, habilite a extensão `vector` uma vez no banco.
