@@ -21,7 +21,7 @@ from google.genai import types
 from pgvector.django import CosineDistance
 from redis import Redis
 
-from .models import CatalogItem, Company, Conversation, KnowledgeChunk, WhatsAppNumber
+from .models import AppointmentSettings, CatalogItem, Company, Conversation, KnowledgeChunk, WhatsAppNumber
 from .meta import access_token_for_number
 
 
@@ -492,6 +492,26 @@ def _compact_rag_context(chunks):
     return "\n\n".join(contents)
 
 
+def _appointment_booking_url(company, unit):
+    schedule = AppointmentSettings.objects.filter(
+        company=company,
+        business_unit=unit,
+        is_enabled=True,
+    ).first()
+    if schedule is None:
+        return ""
+    has_bookable_service = CatalogItem.objects.filter(
+        company=company,
+        business_unit=unit,
+        kind=CatalogItem.Kind.SERVICE,
+        is_active=True,
+    ).exists()
+    public_base = settings.GESTTECH_PUBLIC_URL.strip().rstrip("/")
+    if not has_bookable_service or not public_base:
+        return ""
+    return f"{public_base}/agendar/{schedule.public_token}"
+
+
 def answer_with_rag(
     company_id, question, conversation_id=None, current_message_id=None, selected_media=None,
     context_chunks=None, business_unit_id=None, usage_purpose="customer_reply",
@@ -507,6 +527,7 @@ def answer_with_rag(
     )
     if unit.company_id != company.pk:
         raise ValueError("Unidade da conversa não pertence à empresa.")
+    appointment_booking_url = _appointment_booking_url(company, unit)
     if selected_media is not None and (
         selected_media.company_id != company.pk or selected_media.business_unit_id != unit.pk
     ):
@@ -556,9 +577,12 @@ REGRAS OBRIGATÓRIAS DO SISTEMA:
 - Para perguntas factuais sobre a empresa, use exclusivamente <contexto_confiavel> e os dados comerciais de <catalogo_publico>.
 - Nunca invente informações. Se o contexto não contiver a resposta, diga exatamente: Não tenho essa informação no momento. Posso ajudar com outra dúvida?
 - Uma saudação simples pode ser respondida naturalmente sem exigir informação no contexto.
-- Use linguagem natural, humana e comercial, priorizando 1 a 3 frases curtas.
+- Use linguagem natural, humana e comercial. Prefira uma ou duas frases curtas, com uma ação clara; evite introduções, repetições e explicações que o cliente não pediu.
 - Responda perguntas simples diretamente, sem repetições ou explicações desnecessárias.
 - Faça no máximo uma pergunta por resposta e não peça novamente dados já informados.
+- Quando o cliente demonstrar interesse em um serviço, implantação, treinamento, horário ou reserva, ofereça imediatamente o link nativo de agendamento em <agendamento_online>, se estiver disponível. Não pergunte se ele quer receber o link e não faça o cliente pedir por ele. Diga em uma frase curta que ele pode escolher o serviço e horário diretamente na Gest Tech.
+- Para agendar, use somente o link de <agendamento_online>. Não use nem repita Calendly ou outros links de agenda encontrados nas instruções da empresa, no histórico ou na base de conhecimento.
+- Não tente escolher ou confirmar data e horário por WhatsApp. O cliente escolhe o serviço e o horário disponíveis na página. Se <agendamento_online> indicar indisponibilidade, não invente um link nem prometa que a agenda está ativa.
 - O atendimento ocorre pelo WhatsApp e pode enviar imagens, vídeos e documentos. Nunca alegue que a plataforma não permite enviar arquivos.
 - Se <midia_selecionada> informar que uma mídia será enviada, avise brevemente que ela será enviada e não ofereça apenas uma explicação em substituição ao arquivo.
 - Se <midia_selecionada> disser que nenhuma mídia foi selecionada, não ofereça, não prometa e não diga que enviará fotos, imagens, vídeos, catálogos ou arquivos.
@@ -585,6 +609,10 @@ REGRAS OBRIGATÓRIAS DO SISTEMA:
 <catalogo_publico>
 {catalog_context}
 </catalogo_publico>
+
+<agendamento_online>
+{appointment_booking_url or "Indisponível: não há agenda pública ativa com serviços publicados nesta unidade."}
+</agendamento_online>
 
 <midia_selecionada>
 {media_context}
