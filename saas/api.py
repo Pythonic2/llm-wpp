@@ -1571,9 +1571,21 @@ class ConversationActionView(APIView):
         company, _ = _company_for_request(request, company_id)
         conversation = generics.get_object_or_404(Conversation, company=company, pk=conversation_id)
         if action in {"pause-ai", "resume-ai"}:
-            conversation.ai_paused = action == "pause-ai"
-            conversation.ai_paused_at = timezone.now() if conversation.ai_paused else None
-            conversation.save(update_fields=("ai_paused", "ai_paused_at"))
+            with transaction.atomic():
+                conversation = Conversation.objects.select_for_update().get(
+                    company=company, pk=conversation_id,
+                )
+                conversation.ai_paused = action == "pause-ai"
+                conversation.ai_paused_at = timezone.now() if conversation.ai_paused else None
+                conversation.save(update_fields=("ai_paused", "ai_paused_at"))
+                if not conversation.ai_paused:
+                    # Messages received during human service are context only. Never
+                    # replay them when the AI is turned back on.
+                    Message.objects.filter(
+                        conversation=conversation,
+                        direction=Message.Direction.INBOUND,
+                        ai_status__in=(Message.AIStatus.QUEUED, Message.AIStatus.PROCESSING),
+                    ).update(ai_status=Message.AIStatus.SKIPPED)
         elif action == "assign":
             user_id = request.data.get("user_id")
             user = None if user_id in (None, "") else generics.get_object_or_404(User, pk=user_id)

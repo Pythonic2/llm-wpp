@@ -120,8 +120,13 @@ class ContactSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Contact
-        fields = ("id", "name", "phone", "wa_id", "follow_up_consent_at", "follow_up_consent_source", "follow_up_opted_out_at", "created_at", "updated_at")
-        read_only_fields = ("id", "follow_up_consent_at", "follow_up_consent_source", "follow_up_opted_out_at", "created_at", "updated_at")
+        fields = ("id", "name", "phone", "wa_id", "service_address", "date_of_birth",
+                  "birthday_marketing_consent_at", "birthday_marketing_opted_out_at",
+                  "follow_up_consent_at", "follow_up_consent_source", "follow_up_opted_out_at",
+                  "created_at", "updated_at")
+        read_only_fields = ("id", "birthday_marketing_consent_at", "birthday_marketing_opted_out_at",
+                            "follow_up_consent_at", "follow_up_consent_source", "follow_up_opted_out_at",
+                            "created_at", "updated_at")
         validators = ()
 
     def get_fields(self):

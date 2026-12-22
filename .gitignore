@@ -1,4 +1,5 @@
 .env
+gcp.json
 .venv/
 __pycache__/
 *.py[cod]

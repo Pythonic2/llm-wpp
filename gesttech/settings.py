@@ -92,6 +92,7 @@ if GCS_BUCKET_NAME:
         "BACKEND": "storages.backends.gcloud.GoogleCloudStorage",
         "OPTIONS": {
             "bucket_name": GCS_BUCKET_NAME,
+            "location": os.getenv("GCS_LOCATION", "crm/usuarios").strip("/"),
             "default_acl": None,
             "querystring_auth": True,
             "expiration": int(os.getenv("GCS_SIGNED_URL_EXPIRATION", "300")),
@@ -170,6 +171,10 @@ EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS")
 REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"] = {"public_signup": "5/hour", "public_checkout_pix": "60/minute", "billing_purchase": "10/hour", "team_invite": "30/hour", "team_invite_accept": "30/hour", "team_staff_create": "20/hour", "catalog_import": "5/hour", "catalog_import_status": "120/minute", "login": "30/hour"}
 CELERY_BEAT_SCHEDULE = {
+    "scan-hot-lead-notifications": {
+        "task": "saas.tasks.scan_hot_lead_notifications",
+        "schedule": 5 * 60,
+    },
     "scan-warm-follow-ups": {
         "task": "saas.tasks.scan_warm_follow_ups",
         "schedule": 10 * 60,

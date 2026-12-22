@@ -139,7 +139,9 @@ def test_confirmed_purchase_to_sale_and_refund(shop, method):
         assert create.call_count == 1
     purchase = CatalogPurchase.objects.get()
     assert purchase.amount == 130 and cart["phone"] not in purchase.buyer_encrypted
-    assert not Sale.objects.exists() and Contact.objects.count() == original_count
+    assert not Sale.objects.exists() and Contact.objects.count() == original_count + 1
+    assert purchase.contact is not None
+    assert purchase.contact.name == cart["name"] and purchase.contact.phone == cart["phone"]
     status_url = reverse("catalog-purchase", args=[response.json()["token"]])
     assert guest.get(status_url + "?status=approved").json()["status"] == "ready"
     assert b"unit_cost" not in response.content and cart["name"].encode() not in response.content

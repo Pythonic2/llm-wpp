@@ -12,6 +12,7 @@ from django.utils import timezone
 from .models import CatalogLink, CatalogPurchase
 from .models import (
     AIUsageEvent,
+    Appointment, AppointmentSettings,
     BillingCheckout, BillingCustomer, BillingEvent, BusinessUnit, BusinessUnitEvent,
     BusinessUnitReview, CatalogCategory, CatalogItem,
     CoexistenceWebhookBatch, Company, Contact, Conversation, ConversationReadState, EmbeddedSignupAttempt,
@@ -608,3 +609,18 @@ class MediaAssetAdmin(TenantAdmin):
         super().save_model(request, obj, form, change)
         if not change or any(field in form.changed_data for field in ("name", "description", "tags", "keywords", "product_service", "search_text")):
             transaction.on_commit(lambda: process_media_asset.delay(obj.pk))
+
+
+@admin.register(AppointmentSettings)
+class AppointmentSettingsAdmin(ManualDataAdmin):
+    list_display = ("company", "business_unit", "is_enabled", "max_simultaneous", "updated_at")
+    list_filter = ("is_enabled", "company")
+    search_fields = ("company__name", "business_unit__name")
+
+
+@admin.register(Appointment)
+class AppointmentAdmin(ManualDataAdmin):
+    list_display = ("service_name", "contact", "company", "start_at", "status", "payment_status")
+    list_filter = ("status", "payment_status", "company")
+    search_fields = ("service_name", "contact__name", "contact__phone")
+    readonly_fields = ("customer_token", "request_key", "google_event_id", "calendar_sync_status")

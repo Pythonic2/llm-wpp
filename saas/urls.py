@@ -69,6 +69,9 @@ from .merchant_api import (MerchantConnectionView, MerchantBrandingView, Mercado
                            MerchantOrderActionView, PublicMerchantCheckoutView, PublicMerchantItemImageView,
                            PublicMerchantLogoView,
                            merchant_asaas_webhook, merchant_mercado_webhook)
+from .scheduling_api import (PublicAppointmentView, PublicAppointmentManageView,
+                             CompanyAppointmentSettingsView, CompanyAppointmentListView,
+                             CompanyAppointmentActionView, ContactActivityView)
 
 urlpatterns = [
     path("v1/companies/<uuid:company_id>/catalog/imports/", CatalogImportView.as_view(), name="api-catalog-import"),
@@ -82,6 +85,8 @@ urlpatterns = [
     path("v1/public/orders/<uuid:token>/", PublicMerchantCheckoutView.as_view(), name="merchant-public-checkout"),
     path("v1/public/orders/<uuid:token>/items/<uuid:item_id>/image/", PublicMerchantItemImageView.as_view(), name="merchant-public-item-image"),
     path("v1/public/orders/<uuid:token>/logo/", PublicMerchantLogoView.as_view(), name="merchant-public-logo"),
+    path("v1/public/appointments/<uuid:token>/", PublicAppointmentView.as_view(), name="public-appointments"),
+    path("v1/public/appointment-management/<uuid:customer_token>/", PublicAppointmentManageView.as_view(), name="public-appointment-management"),
     path("v1/companies/<uuid:company_id>/payment-integrations/", MerchantConnectionView.as_view(), name="merchant-connections"),
     path("v1/companies/<uuid:company_id>/payment-integrations/branding/", MerchantBrandingView.as_view(), name="merchant-branding"),
     path("v1/companies/<uuid:company_id>/payment-integrations/mercado-pago/start/", MercadoOAuthStartView.as_view(), name="merchant-mp-start"),
@@ -171,6 +176,10 @@ urlpatterns = [
     path("v1/companies/<uuid:company_id>/orders/<uuid:order_id>/", OrderDetailView.as_view(), name="api-order-detail"),
     path("v1/companies/<uuid:company_id>/orders/<uuid:order_id>/<str:action>/", OrderDecisionView.as_view(), name="api-order-decision"),
     path("v1/companies/<uuid:company_id>/contacts/", ContactListView.as_view(), name="api-contacts"),
+    path("v1/companies/<uuid:company_id>/contacts/<int:contact_id>/activities/", ContactActivityView.as_view(), name="api-contact-activities"),
+    path("v1/companies/<uuid:company_id>/appointment-settings/", CompanyAppointmentSettingsView.as_view(), name="api-appointment-settings"),
+    path("v1/companies/<uuid:company_id>/appointments/", CompanyAppointmentListView.as_view(), name="api-appointments"),
+    path("v1/companies/<uuid:company_id>/appointments/<uuid:appointment_id>/<str:action>/", CompanyAppointmentActionView.as_view(), name="api-appointment-action"),
     path(
         "v1/companies/<uuid:company_id>/contacts/<int:object_id>/",
         ContactDetailView.as_view(),

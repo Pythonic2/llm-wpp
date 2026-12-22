@@ -115,6 +115,19 @@ def scan_warm_follow_ups():
 
 
 @shared_task
+def scan_hot_lead_notifications():
+    """Recover hot-lead alerts missed when an analysis task could not enqueue them."""
+    ids = list(Conversation.objects.filter(
+        lead_temperature=Conversation.LeadTemperature.HOT,
+        hot_lead_notification_message_id="",
+        company__hot_lead_notifications_enabled=True,
+    ).exclude(company__hot_lead_notification_phone="").values_list("pk", flat=True)[:200])
+    for conversation_id in ids:
+        notify_hot_lead.delay(conversation_id)
+    return len(ids)
+
+
+@shared_task
 def send_warm_follow_up(conversation_id):
     """At most one Meta submission per inbound cycle; ambiguous crashes stay pending."""
     from .follow_up import DAILY_LIMIT, eligibility, generate_follow_up_text
@@ -446,8 +459,8 @@ def _split_whatsapp_notification(text, limit=4000):
     return chunks
 
 
-@shared_task(autoretry_for=(Exception,), retry_backoff=True, max_retries=3)
-def notify_hot_lead(conversation_id):
+@shared_task(bind=True, autoretry_for=(Exception,), retry_backoff=True, max_retries=3)
+def notify_hot_lead(self, conversation_id):
     conversation = Conversation.objects.select_related(
         "company", "contact", "whatsapp_number"
     ).get(pk=conversation_id)
@@ -464,11 +477,24 @@ def notify_hot_lead(conversation_id):
         if quiet_for < 90:
             notify_hot_lead.apply_async(args=[conversation.pk], countdown=max(5, int(90 - quiet_for) + 1))
             return
-    attempt_id = f"pending:{uuid.uuid4()}"
-    claimed = Conversation.objects.filter(pk=conversation.pk, lead_temperature=Conversation.LeadTemperature.HOT,
-                                          hot_lead_notification_message_id="").update(hot_lead_notification_message_id=attempt_id)
-    if not claimed:
+    attempt_id = f"pending:{self.request.id}"
+    current_attempt = Conversation.objects.filter(pk=conversation.pk).values_list(
+        "hot_lead_notification_message_id", flat=True,
+    ).first()
+    if current_attempt == attempt_id:
+        # Celery retries keep the task id, so a transient WhatsApp/API error can
+        # retry this same claimed notification instead of silently returning.
+        pass
+    elif current_attempt:
         return
+    else:
+        claimed = Conversation.objects.filter(
+            pk=conversation.pk,
+            lead_temperature=Conversation.LeadTemperature.HOT,
+            hot_lead_notification_message_id="",
+        ).update(hot_lead_notification_message_id=attempt_id)
+        if not claimed:
+            return
     try:
         details = extract_hot_lead_details(conversation.pk)
     except Exception:
@@ -776,6 +802,8 @@ def answer_inbound_message(self, message_id):
             conversation = Conversation.objects.select_for_update().select_related("whatsapp_number").get(
                 pk=incoming.conversation_id
             )
+            if incoming.ai_status != Message.AIStatus.PROCESSING:
+                return
             if (
                 conversation.ai_paused
                 or not conversation.whatsapp_number.ai_enabled

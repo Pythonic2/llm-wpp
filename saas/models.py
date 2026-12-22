@@ -1,4 +1,5 @@
 import uuid
+from datetime import time
 from decimal import Decimal
 
 from django.conf import settings
@@ -13,6 +14,10 @@ from pgvector.django import VectorField
 DEFAULT_AI_INSTRUCTIONS = """Atue como uma pessoa da equipe de atendimento da empresa e responda em português do Brasil.
 Seja natural, cordial, direto e prestativo. Responda como quem conhece a empresa e adapte o nível de detalhe à dúvida do cliente.
 Não diga nem insinue que você consultou documentos, um sistema, uma base de conhecimento ou um contexto fornecido."""
+
+
+def default_closed_weekdays():
+    return [5, 6]
 
 
 class Company(models.Model):
@@ -206,6 +211,11 @@ class Contact(models.Model):
     wa_id = models.CharField(max_length=64, blank=True, default="")
     name = models.CharField(max_length=160, blank=True)
     phone = models.CharField(max_length=32, blank=True)
+    service_address = models.TextField(blank=True, max_length=1000)
+    date_of_birth = models.DateField(null=True, blank=True)
+    birthday_marketing_consent_at = models.DateTimeField(null=True, blank=True)
+    birthday_marketing_consent_source = models.CharField(max_length=160, blank=True)
+    birthday_marketing_opted_out_at = models.DateTimeField(null=True, blank=True)
     metadata = models.JSONField(default=dict, blank=True)
     follow_up_consent_at = models.DateTimeField(null=True, blank=True)
     follow_up_consent_source = models.CharField(max_length=160, blank=True)
@@ -216,6 +226,94 @@ class Contact(models.Model):
         constraints = [models.UniqueConstraint(fields=["company", "wa_id"], condition=~models.Q(wa_id=""), name="unique_company_contact")]
 
     def __str__(self): return self.name or self.wa_id
+
+
+class AppointmentSettings(models.Model):
+    """Public schedule and capacity for one business unit."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="appointment_settings")
+    business_unit = models.OneToOneField(BusinessUnit, on_delete=models.CASCADE, related_name="appointment_settings")
+    public_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    is_enabled = models.BooleanField(default=False)
+    timezone_name = models.CharField(max_length=64, default="America/Sao_Paulo")
+    opens_at = models.TimeField(default=time(9, 0))
+    closes_at = models.TimeField(default=time(18, 0))
+    slot_interval_minutes = models.PositiveSmallIntegerField(default=30)
+    default_duration_minutes = models.PositiveSmallIntegerField(default=60)
+    buffer_minutes = models.PositiveSmallIntegerField(default=0)
+    max_simultaneous = models.PositiveSmallIntegerField(default=1)
+    closed_weekdays = models.JSONField(default=default_closed_weekdays, blank=True)
+    blocked_dates = models.JSONField(default=list, blank=True)
+    require_address = models.BooleanField(default=False)
+    booking_window_days = models.PositiveSmallIntegerField(default=90)
+    minimum_notice_minutes = models.PositiveIntegerField(default=120)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def clean(self):
+        if self.business_unit_id and self.business_unit.company_id != self.company_id:
+            raise ValidationError("A unidade pertence a outra empresa.")
+        if self.opens_at and self.closes_at and self.closes_at <= self.opens_at:
+            raise ValidationError({"closes_at": "O encerramento precisa ser depois da abertura."})
+        if not 5 <= self.slot_interval_minutes <= 240:
+            raise ValidationError({"slot_interval_minutes": "Use um intervalo entre 5 e 240 minutos."})
+        if not 5 <= self.default_duration_minutes <= 1440:
+            raise ValidationError({"default_duration_minutes": "Use uma duração entre 5 minutos e 24 horas."})
+        if self.max_simultaneous not in {*range(1, 6), *range(10, 1001, 5)}:
+            raise ValidationError({"max_simultaneous": "Escolha entre 1 e 5 ou aumente em grupos de 5."})
+        if not isinstance(self.closed_weekdays, list) or any(type(day) is not int or not 0 <= day <= 6 for day in self.closed_weekdays):
+            raise ValidationError({"closed_weekdays": "Informe os dias fechados como números de 0 (segunda) a 6 (domingo)."})
+        if not isinstance(self.blocked_dates, list) or any(not isinstance(day, str) for day in self.blocked_dates):
+            raise ValidationError({"blocked_dates": "Informe as datas bloqueadas no formato AAAA-MM-DD."})
+
+
+class Appointment(models.Model):
+    class Status(models.TextChoices):
+        CONFIRMED = "confirmed", "Confirmado"
+        CANCELLATION_REQUESTED = "cancellation_requested", "Cancelamento solicitado"
+        CANCELLED = "cancelled", "Cancelado"
+        COMPLETED = "completed", "Concluído"
+        NO_SHOW = "no_show", "Não compareceu"
+
+    class PaymentStatus(models.TextChoices):
+        NOT_REQUIRED = "not_required", "Não exige pagamento online"
+        PENDING = "pending", "Pagamento pendente"
+        CONFIRMED = "confirmed", "Pagamento confirmado"
+        REFUNDED = "refunded", "Reembolsado"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name="appointments")
+    business_unit = models.ForeignKey(BusinessUnit, on_delete=models.RESTRICT, related_name="appointments")
+    contact = models.ForeignKey(Contact, on_delete=models.RESTRICT, related_name="appointments")
+    service = models.ForeignKey("CatalogItem", null=True, blank=True, on_delete=models.SET_NULL, related_name="appointments")
+    service_name = models.CharField(max_length=200)
+    start_at = models.DateTimeField()
+    end_at = models.DateTimeField()
+    customer_address = models.TextField(blank=True, max_length=1000)
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.CONFIRMED)
+    payment_status = models.CharField(max_length=16, choices=PaymentStatus.choices, default=PaymentStatus.NOT_REQUIRED)
+    request_key = models.UUIDField()
+    customer_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    cancellation_requested_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    google_event_id = models.CharField(max_length=128, blank=True)
+    calendar_sync_status = models.CharField(max_length=16, default="not_connected")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=("company", "request_key"), name="unique_company_appointment_request")]
+        indexes = [models.Index(fields=("company", "start_at", "status"), name="appointment_company_start_idx")]
+
+    def clean(self):
+        if self.business_unit_id and self.business_unit.company_id != self.company_id:
+            raise ValidationError("A unidade pertence a outra empresa.")
+        if self.contact_id and self.contact.company_id != self.company_id:
+            raise ValidationError("O cliente pertence a outra empresa.")
+        if self.service_id and self.service.company_id != self.company_id:
+            raise ValidationError("O serviço pertence a outra empresa.")
+        if self.end_at <= self.start_at:
+            raise ValidationError({"end_at": "O fim precisa ser depois do início."})
 
 
 class Conversation(models.Model):
@@ -578,7 +676,7 @@ class KnowledgeChunk(models.Model):
 
 def media_upload_path(instance, filename):
     suffix = filename.rsplit(".", 1)[-1].lower() if "." in filename else "bin"
-    return f"companies/{instance.company_id}/media/{uuid.uuid4()}.{suffix}"
+    return f"{instance.company_id}/suas_midias/{uuid.uuid4()}.{suffix}"
 
 
 class MediaCategory(models.Model):
@@ -775,6 +873,7 @@ class CatalogPurchase(models.Model):
     public_token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     connection = models.ForeignKey(MerchantPaymentConnection, on_delete=models.RESTRICT)
     business_unit = models.ForeignKey(BusinessUnit, on_delete=models.RESTRICT)
+    contact = models.ForeignKey(Contact, null=True, blank=True, on_delete=models.SET_NULL, related_name="catalog_purchases")
     request_key = models.CharField(max_length=64, unique=True, editable=False)
     payload_hash = models.CharField(max_length=64, editable=False)
     buyer_encrypted = models.TextField(editable=False, blank=True)

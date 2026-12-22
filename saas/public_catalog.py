@@ -22,6 +22,7 @@ from .billing import company_billing_available
 from .merchant_checkout import refresh_mercado_payment
 from .merchant_providers import MerchantProviderError, create_mercado_preference, seal
 from .models import CatalogItem, CatalogLink, CatalogPurchase, MediaAsset, MerchantCheckout, MerchantPaymentConnection
+from .scheduling import upsert_booking_contact
 
 
 def _eligible(company):
@@ -239,8 +240,14 @@ def _reserve(token, data):
         if not seller or seller.environment != data["environment"]:
             raise ValidationError({"detail": "O pagamento online mudou ou está indisponível. Atualize o catálogo."})
         lines, total, unit = _snapshot(items, data["items"])
+        contact = None
+        if data.get("name") and data.get("phone"):
+            contact = upsert_booking_contact(
+                link.company, name=data["name"], phone=data["phone"],
+            )
         purchase = CatalogPurchase.objects.create(
-            business_unit=unit, connection=seller, payment_method=data["method"], items=lines,
+            business_unit=unit, connection=seller, contact=contact,
+            payment_method=data["method"], items=lines,
             amount=total, request_key=key, payload_hash=fingerprint, expires_at=timezone.now() + timedelta(hours=24),
             buyer_encrypted=seal({"name": data["name"], "phone": data["phone"]}) if seller.environment == "production" else "",
         )

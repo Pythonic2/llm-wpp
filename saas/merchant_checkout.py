@@ -196,10 +196,17 @@ def _sale_from_payment(checkout, receipts):
 
 
 def _catalog_sale(checkout, receipts):
-    # Called under a checkout row lock. Never bind a guest to an existing WhatsApp identity.
+    # Called under a checkout row lock. The guest contact was recorded when
+    # checkout began, so payment updates the same customer history.
     company = checkout.connection.company
-    buyer = unseal(checkout.buyer_encrypted)
-    contact = Contact.objects.create(company=company, name=buyer["name"], phone=buyer["phone"])
+    contact = checkout.contact
+    if contact is None:
+        buyer = unseal(checkout.buyer_encrypted)
+        from .scheduling import upsert_booking_contact
+
+        contact = upsert_booking_contact(company, name=buyer["name"], phone=buyer["phone"])
+        checkout.contact = contact
+        checkout.save(update_fields=("contact", "updated_at"))
     sale = Sale.objects.create(
         company=company, business_unit=checkout.business_unit, contact=contact, sold_at=checkout.paid_at,
         subtotal=checkout.amount, total=checkout.amount, attribution=Sale.Attribution.EXTERNAL,
