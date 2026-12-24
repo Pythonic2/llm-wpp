@@ -19,7 +19,7 @@ Permitir que empresas optem por retomar automaticamente, com IA, contatos de con
 ## Regras comuns propostas
 
 - Recurso desligado por padrão por empresa; administrador habilita depois de configurar consentimento de retorno por contato, com data e origem, e de escolher número ativo.
-- Só considerar conversas `warm`, oportunidade aberta, não encerradas, sem IA pausada e sem atendimento humano em andamento. Contato com descadastro ou sem consentimento explícito é excluído.
+- Só considerar conversas `warm`, oportunidade aberta, não encerradas e sem IA pausada. Ter um atendente atribuído não bloqueia o follow-up. Contato com descadastro ou sem consentimento explícito é excluído.
 - Usar a hora da última mensagem **recebida do cliente** para janela Meta e inatividade; revalidar imediatamente antes de enviar para evitar corrida com nova resposta, fechamento, cancelamento de consentimento ou pausa humana.
 - Um envio automático por ciclo de inatividade e no máximo um por contato em 7 dias, com limite diário por empresa; sem rajadas de mensagens ao ativar o recurso.
 - Gerar texto curto e contextual pela IA, com opção clara de atendimento humano; nunca prometer preço, desconto ou estoque não confirmados. Falha de IA não gera mensagem genérica não revisada.

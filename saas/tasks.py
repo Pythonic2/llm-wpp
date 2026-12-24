@@ -97,7 +97,6 @@ def scan_warm_follow_ups():
         lead_temperature=Conversation.LeadTemperature.WARM,
         opportunity_status=Conversation.OpportunityStatus.OPEN,
         ai_paused=False,
-        assigned_to__isnull=True,
         contact__follow_up_consent_at__isnull=False,
         contact__follow_up_opted_out_at__isnull=True,
         whatsapp_number__is_active=True,

@@ -38,8 +38,8 @@ def eligibility(conversation, now=None, ignore_attempt_id=None):
         return None, "disabled"
     if conversation.lead_temperature != Conversation.LeadTemperature.WARM or conversation.opportunity_status != Conversation.OpportunityStatus.OPEN:
         return None, "not_warm_open"
-    if conversation.status == Conversation.Status.CLOSED or conversation.ai_paused or conversation.assigned_to_id:
-        return None, "human_or_closed"
+    if conversation.status == Conversation.Status.CLOSED or conversation.ai_paused:
+        return None, "paused_or_closed"
     if not contact.follow_up_consent_at or not contact.follow_up_consent_source or contact.follow_up_opted_out_at:
         return None, "no_consent"
     if not number.is_active or not number.ai_enabled or number.connection_state == "disconnected" or not number_billing_available(number):
